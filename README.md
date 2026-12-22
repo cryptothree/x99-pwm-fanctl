@@ -21,6 +21,7 @@ Control a shared set of GPU cooling fans on Ubuntu. The systemd service runs wit
 ## Requirements
 
 - Ubuntu with systemd, a `sudo` group, and system Python 3.11 or later with `curses` and `tomllib`.
+- The management script uses `flock` from `util-linux` to prevent concurrent changes.
 - An NVIDIA driver providing `libnvidia-ml.so.1`. The service reads NVML directly without launching `nvidia-smi`.
 - Exactly one Linux hwmon controller named `nct6798`. Load its driver at boot. On the chosen channel `N`, both `pwmN_mode` and `pwmN_enable` must be `1` (manual PWM).
 - The reference setup uses an externally powered fan controller. The motherboard's SYS_FAN header supplies PWM and receives one tachometer signal. Only `fanN_input` is monitored, so the service cannot detect each fan stopping independently. Do not run another controller that writes to `pwmN`.
@@ -48,6 +49,8 @@ sudo ./fanctl.sh
 2. For a fresh setup, choose a channel from the RPM and PWM readings (default: `1`). At `Invert PWM?`, enter `y` for inverted (default) or `n` for normal. The scan cannot verify wiring or polarity. Press `q` at a prompt to cancel without saving.
 3. Check the first readings and confirm the fans spin reliably at the lowest configured speed before increasing the load. If startup or the first sample fails, the installed files remain available for troubleshooting.
 
+If the menu reports **Incomplete installation**, stop the service if it is running, fix the reported error, then choose **1. Install** again from the same checkout. You can reuse the saved configuration. Disabling auto start alone does not make an installation incomplete.
+
 ## Service management
 
 ```bash
@@ -64,10 +67,12 @@ Run the manager as root or with sudo. Only the monitoring panel, `fanctl`, is li
 | 5. Restart | Requires a running service. Returns to AUTO. |
 | 6. Configure fan | Selects a channel and PWM polarity while stopped. Start manually with option 3. |
 | 7 / 8. Enable / disable auto start | Changes startup at boot without starting or stopping the service. |
-| 9. Check hardware | Reads GPU and fan sensors and validates the config without changing PWM. |
+| 9. Check hardware | Checks sensors and configuration against the saved GPU inventory when available. Does not change PWM or the inventory. |
 | 0. Exit | Leaves the service unchanged. |
 
-The menu refreshes after each action. The selected channel and polarity are saved together in `/opt/fanctl/config.toml`. For example, `fan_channel = 2` pairs `fan2_input` with `pwm2`. All modes use PWM values 1 to 254. Older configurations without `pwm_inverted` retain inverted operation.
+The menu refreshes after each action. Only one manager can make changes at a time, including while waiting for confirmation. If the manager is busy, finish or cancel the other operation and retry. Option 9 remains available.
+
+The selected channel and polarity are saved together in `/opt/fanctl/config.toml`. For example, `fan_channel = 2` pairs `fan2_input` with `pwm2`. All modes use PWM values 1 to 254. Older configurations without `pwm_inverted` retain inverted operation.
 
 ## Controls
 

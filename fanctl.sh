@@ -4,6 +4,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 022
 
 base=/opt/fanctl
+lock_file=/run/fanctl-manager.lock
 bin_dir=/usr/local/bin
 cli=$bin_dir/fanctl
 unit=/etc/systemd/system/fanctl.service
@@ -12,6 +13,15 @@ source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 files=(fanctl daemon.py config.toml fanctl.service fanctl.sh)
 
 die() { printf 'fanctl: %s\n' "$*" >&2; exit 1; }
+
+lock_action() {
+    # The action process holds fd 9 through its EXIT trap. Keep the lock
+    # outside the service's runtime directory, which disappears on stop.
+    umask 077
+    exec 9>>"$lock_file"
+    umask 022
+    flock -n 9 || die "Manager busy or lock unavailable. Try again later."
+}
 
 confirm() {
     local answer
@@ -49,13 +59,19 @@ check_paths() {
     check_link "$wants" "$base/fanctl.service"
 }
 
-installed() {
+has_links() {
     # A retained config or an in-place checkout alone is not an installation.
     [[ -L $cli || -L $unit || -L $wants ]]
 }
 
+installation_complete() {
+    # The boot link is optional: a disabled service must still be startable.
+    [[ -L $cli && -L $unit && -x $base/fanctl && -x $base/fanctl.sh &&
+       -f $base/fanctl.service && -f $base/daemon.py && -f $base/config.toml ]]
+}
+
 require_installed() {
-    installed || die "Not installed"
+    has_links || die "Not installed"
     [[ -f $base/fanctl.service ]] || die "Missing installed unit file"
     grep -Fxq "ExecStart=/usr/bin/python3 -IB $base/daemon.py" "$base/fanctl.service" || die "Unknown service"
     cmp -s "$source_dir/fanctl.service" "$base/fanctl.service" || die "Unexpected unit file"
@@ -87,8 +103,8 @@ require_stopped() {
     esac
 }
 
-require_new() {
-    if installed; then die "Already installed. Use Configure Fan to change settings."; fi
+require_installable() {
+    if installation_complete; then die "Already installed. Use Configure Fan to change settings."; fi
     require_stopped
 }
 
@@ -120,6 +136,7 @@ configure_fan() {
 
 start_service() {
     local action=$1
+    installation_complete || die "Incomplete installation. Stop the service and retry Install (1)."
     if [[ $action == restart ]]; then
         [[ $(service_state) == active ]] || die "Service is not running"
     else
@@ -133,7 +150,7 @@ start_service() {
 
 install_app() {
     local f config="$source_dir/config.toml" option=--select-fan
-    require_new
+    require_installable
     for f in "${files[@]}"; do
         [[ -f $source_dir/$f && ! -L $source_dir/$f ]] || die "Missing or unsafe file: $f"
         if [[ $source_dir != "$base" && -e $base/$f && $f != config.toml ]]; then
@@ -141,7 +158,7 @@ install_app() {
         fi
     done
     systemd-analyze verify "$source_dir/fanctl.service"
-    if [[ $source_dir != "$base" && -f $base/config.toml ]] &&
+    if [[ -f $base/config.toml ]] && { [[ $source_dir != "$base" ]] || has_links; } &&
             confirm "Reuse $base/config.toml?" "[Y/n]"; then
         config="$base/config.toml"
         option=--check
@@ -149,7 +166,7 @@ install_app() {
     prepare_config "$source_dir" "$config" "$option"
     check_paths
     check_unit
-    require_new
+    require_installable
     if [[ $source_dir != "$base" ]]; then
         install -d -m 755 -o root -g root "$base"
         for f in "${files[@]}"; do
@@ -166,9 +183,15 @@ install_app() {
     done
     chmod 755 "$base/fanctl" "$base/fanctl.sh"
     if [[ ! -d $bin_dir ]]; then install -d "$bin_dir"; fi
-    ln -s "$base/fanctl" "$cli"
+    if [[ ! -L $cli ]]; then ln -s "$base/fanctl" "$cli"; fi
     systemctl daemon-reload
-    set_autostart enable
+    if [[ ! -L $wants ]]; then
+        set_autostart enable
+    elif [[ ! -L $unit ]]; then
+        systemctl link "$base/fanctl.service"
+    fi
+    check_paths
+    check_unit
     start_service start
     printf '%s\n' 'Installed, enabled at boot and running in AUTO.' \
         'Open: fanctl    Manage: sudo /opt/fanctl/fanctl.sh'
@@ -203,7 +226,7 @@ set_autostart() {
     if [[ $1 == enable ]]; then
         [[ ! -L $wants ]] || die "Auto start is already enabled"
         systemctl enable "$base/fanctl.service"
-        [[ -L $wants ]] || die "Auto start was not enabled"
+        [[ -L $unit && -L $wants ]] || die "Auto start was not enabled"
         printf '%s\n' 'Auto start enabled. Current service state unchanged.'
     else
         [[ -L $wants ]] || die "Auto start is already disabled"
@@ -265,13 +288,14 @@ uninstall_app() {
 }
 
 run_action() {
+    if [[ $1 != check ]]; then lock_action; fi
     check_paths
     if [[ $1 != check ]]; then check_unit; fi
     case "$1" in
         install) install_app; return ;;
         check)
             local app=$source_dir
-            if installed; then require_installed; app=$base; fi
+            if has_links; then require_installed; app=$base; fi
             run_daemon "$app" --check
             return ;;
     esac
@@ -289,11 +313,13 @@ menu() {
     local choice state boot actions=(exit install uninstall start stop restart configure enable disable check)
     while true; do
         printf '\n  X99 PWM Fan Control\n  --------------------------------------\n'
-        if installed; then
+        if installation_complete; then
             state=$(service_state) || state=unknown
             boot=disabled
             if [[ -L $wants ]]; then boot=enabled; fi
             printf '  Installed | Service: %s | Boot: %s\n' "$state" "$boot"
+        elif has_links; then
+            printf '  Incomplete installation. Stop the service and retry Install (1).\n'
         else
             printf '  Not installed\n'
         fi
@@ -321,6 +347,7 @@ menu() {
 
 main() {
     [[ $EUID == 0 ]] || die "Run as root or use sudo ./fanctl.sh"
+    command -v flock >/dev/null || die "Missing flock. Install util-linux first."
     if [[ $# == 0 ]]; then menu; return; fi
     case "$1" in
         uninstall) [[ $# == 1 || ( $# == 2 && $2 == --purge ) ]] || die "Usage: fanctl.sh uninstall [--purge]" ;;

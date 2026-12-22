@@ -86,10 +86,11 @@ class NVML:
 class GPUInventory:
     """Remember GPUs across service restarts, but not an explicit stop or reboot."""
 
-    def __init__(self, directory=None):
+    def __init__(self, directory=None, *, read_only=False):
         self.max_count = 0
         self.uuids = set()
         self.dirty = False
+        self.read_only = read_only
         self.path = directory / "gpu-inventory.json" if directory else None
         if self.path and self.path.exists():
             saved = json.loads(self.path.read_text())
@@ -105,7 +106,7 @@ class GPUInventory:
             self.max_count = max(self.max_count, count)
             self.uuids.update(visible)
             self.dirty = True
-        if self.path and self.dirty:
+        if self.path and self.dirty and not self.read_only:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(dict(max_count=self.max_count, uuids=sorted(self.uuids))))
             tmp.replace(self.path)
@@ -203,9 +204,11 @@ def interpolate(points, temp):
     if temp <= points[0][0]:
         return points[0][1]
     for (a, low), (b, high) in zip(points, points[1:]):
-        if temp <= b:
-            return low + (high - low) * (temp - a) / (b - a)
-    return 100
+        if temp == b:
+            return high
+        if temp < b:
+            return min(high, low + (high - low) * (temp - a) / (b - a))
+    return points[-1][1]
 
 
 def to_pwm(level, inverted):
@@ -469,7 +472,7 @@ def main():
     nvml = NVML()
     try:
         if inspect:
-            rows, problem = GPUInventory().read(nvml)
+            rows, problem = GPUInventory(RUN, read_only=True).read(nvml)
             if problem:
                 raise RuntimeError(problem)
             for gpu in rows:

@@ -1,8 +1,10 @@
 """Run the real Bash actions in a disposable directory with simulated systemd."""
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -15,7 +17,22 @@ unit=$PWD/unit
 wants=$PWD/wants
 bin_dir=$PWD
 cli=$PWD/cli
+lock_file=$PWD/manager.lock
 export TMPDIR=$PWD/staging
+
+# Use the real utility on Ubuntu and the equivalent kernel lock on macOS.
+if ! command -v flock >/dev/null; then
+    flock() {
+        [[ $1 == -n ]] || return 2
+        "$TEST_PYTHON" -IB -c '
+import fcntl, sys
+try:
+    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+' "$2"
+    }
+fi
 
 # No privileged commands or GNU-only flags are needed on the test host.
 chown() { :; }
@@ -90,7 +107,7 @@ class ManagerTest(unittest.TestCase):
         self.calls.write_text("")
         run = subprocess.run(
             ["/bin/bash", "-c", HARNESS, "test", self.app if installed else self.src, name],
-            cwd=self.root, env=dict(os.environ, FAULT=fault), capture_output=True,
+            cwd=self.root, env=dict(os.environ, FAULT=fault, TEST_PYTHON=sys.executable), capture_output=True,
             input=answers, text=True, timeout=10,
         )
         output = run.stdout + run.stderr
@@ -119,6 +136,51 @@ class ManagerTest(unittest.TestCase):
         self.assertTrue(self.cfg.is_file())
         self.action("start", fault="status", failed=True)
 
+    def test_retry_partial_registration_and_keep_settings(self):
+        for fault in ("daemon-reload", "enable"):
+            with self.subTest(fault=fault):
+                self.action("install", fault=fault, failed=True)
+                self.assertTrue((self.root / "cli").is_symlink())
+                self.assertIn("Incomplete", self.action("menu", "0\n"))
+                self.assertIn("Incomplete", self.action("start", failed=True))
+                self.cfg.write_text("previous")
+                self.action("install", "\n", installed=True)
+                self.assertEqual(self.cfg.read_text(), "previous")
+                self.assertIn("--check", self.calls.read_text())
+                self.assertTrue((self.root / "unit").is_symlink())
+                self.assertEqual(self.state.read_text().strip(), "active")
+                self.action("uninstall", "y\ny\n")
+
+    def test_retry_does_not_replace_conflicting_files(self):
+        self.action("install", fault="enable", failed=True)
+        target = self.app / "daemon.py"
+        target.write_text("other version")
+        self.assertIn("Different file", self.action("install", failed=True))
+        self.assertEqual(target.read_text(), "other version")
+
+    def test_uninstall_excludes_concurrent_start_until_cleanup(self):
+        self.action("install")
+        self.action("disable")
+        self.action("stop")
+        # Pause at the confirmation prompt with a second manager ready to start.
+        with subprocess.Popen(
+            ["/bin/bash", "-c", HARNESS, "test", self.app, "uninstall"],
+            cwd=self.root, env=dict(os.environ, FAULT="", TEST_PYTHON=sys.executable),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ) as removal:
+            try:
+                self.assertTrue(select.select([removal.stdout], [], [], 5)[0], "No uninstall prompt")
+                self.assertEqual(removal.stdout.read(9), "Uninstall")
+                self.assertIn("busy", self.action("start", failed=True))
+                self.assertEqual(self.state.read_text().strip(), "inactive")
+                self.action("check")
+                self.assertEqual(self.calls.read_text().splitlines(), ["--check"])
+            finally:
+                removal.communicate("n\n", timeout=5)
+            self.assertEqual(removal.returncode, 0)
+        self.action("start")
+        self.assertEqual(self.state.read_text().strip(), "active")
+
     def test_auto_start_toggle_preserves_manual_control(self):
         self.action("install")
         self.action("enable", failed=True)
@@ -126,6 +188,7 @@ class ManagerTest(unittest.TestCase):
         self.assertEqual(self.state.read_text().strip(), "active")
         self.action("disable", failed=True)
         self.action("stop")
+        self.assertIn("Already installed", self.action("install", failed=True))
         self.action("start")
         self.action("enable")
         self.assertTrue((self.root / "wants").is_symlink())

@@ -61,6 +61,16 @@ class PolicyTest(unittest.TestCase):
             self.assertEqual(pwm, sorted(pwm, reverse=inverted))
             self.assertTrue(all(1 <= value <= 254 for value in pwm))
 
+    def test_fractional_curve_endpoints_are_exact(self):
+        points = [[25, 25], [38.9, 100]]
+        policy = daemon["Policy"]({**config(), "curve": points})
+        self.assertEqual(daemon["interpolate"](points, 38.9), 100)
+        for temp in (39, 50, 64):
+            level, problem = policy.select(temp, 0)
+            self.assertEqual((level, problem), (100, ""))
+            self.assertEqual(daemon["to_pwm"](level, True), 1)
+            self.assertEqual(daemon["to_pwm"](level, False), 254)
+
     def test_decrease_requires_continuous_cooldown(self):
         for sec, temp in [(0, 47), (1, 38), (12, 39), (13, 38), (27, 36)]:
             self.policy.command(b"auto")
@@ -284,6 +294,24 @@ class HardwareTest(unittest.TestCase):
         self.assertEqual(self.pwm.read_text(), "1\n")
         self.gpus.append(dict(temp=25, uuid="B"))
         self.assertEqual(self.tick()["problem"], "Safety hold")
+
+    def test_check_compares_saved_inventory_without_updating_it(self):
+        self.tick()
+        missing = self.gpus.pop()
+        with self.assertRaisesRegex(RuntimeError, "GPU missing"):
+            self.command("--check")
+        self.gpus.extend([missing, dict(index=2, name="GPU C", uuid="C", temp=27)])
+        with patch.object(Path, "write_text", side_effect=AssertionError):
+            self.assertIn("GPU C", self.command("--check"))
+        saved = daemon["GPUInventory"](self.run)
+        self.assertEqual((saved.max_count, saved.uuids), (2, {"A", "B"}))
+
+    def test_check_rejects_replaced_gpu_even_at_the_same_count(self):
+        self.tick()
+        self.gpus[0]["uuid"] = "C"
+        with self.assertRaisesRegex(RuntimeError, "GPU missing"):
+            self.command("--check")
+        self.assertEqual(daemon["GPUInventory"](self.run).uuids, {"A", "B"})
 
     def test_first_temperature_failure_keeps_both_gpus_across_restart(self):
         def fail_first(index, handle, uuid):
