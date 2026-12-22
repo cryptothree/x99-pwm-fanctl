@@ -1,0 +1,27 @@
+[Unit]
+Description=X99 shared GPU fan controller
+After=systemd-modules-load.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/python3 -IB /opt/fanctl/daemon.py
+ExecStopPost=/usr/bin/python3 -IB /opt/fanctl/daemon.py --failsafe
+RuntimeDirectory=fanctl
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
+Restart=always
+RestartSec=3
+WatchdogSec=15
+TimeoutStartSec=20
+TimeoutStopSec=8
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

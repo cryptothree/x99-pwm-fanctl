@@ -1,0 +1,171 @@
+"""No root access, NVML or sysfs required. Never use real fan controls."""
+from contextlib import ExitStack
+import curses
+from pathlib import Path
+import runpy
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+BASE = Path(__file__).resolve().parents[1]
+daemon = runpy.run_path(str(BASE / "daemon.py"))
+cli = runpy.run_path(str(BASE / "fanctl"))
+
+
+def config():
+    return dict(poll_seconds=2, cooldown_seconds=15, hysteresis_c=2, emergency_c=65,
+                curve=[[25, 25], [30, 50], [35, 75], [40, 100]])
+
+
+class PolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = daemon["Policy"](config())
+
+    def test_config(self):
+        daemon["load_config"]()
+        with TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            for key, value in (("poll_seconds", "0"), ("poll_seconds", "true"),
+                               ("curve", "[[20, 100], [30, 25], [40, 100]]"),
+                               ("curve", "[[20, 25], [40, 99]]"),
+                               ("curve", "[[20, 25], [40, nan]]")):
+                with self.subTest(key=key, value=value):
+                    values = config()
+                    values[key] = value
+                    cfg.write_text("".join(f"{k} = {v}\n" for k, v in values.items()))
+                    with self.assertRaises(ValueError):
+                        daemon["load_config"](cfg)
+
+    def test_auto_curve_inverted(self):
+        self.assertEqual(self.policy.mode, "auto")
+        for temp, level, pwm in [(20, 25, 191), (30, 50, 127), (35, 75, 63),
+                                 (37, 85, 38), (40, 100, 1), (50, 100, 1)]:
+            self.assertEqual(self.policy.select(temp, 0), (level, ""))
+            self.assertEqual(daemon["to_pwm"](level), pwm)
+        self.assertEqual(daemon["to_pwm"](62.5), 95)
+
+    def test_decrease_requires_continuous_cooldown(self):
+        for sec, temp in [(0, 47), (1, 38), (12, 39), (13, 38), (27, 36)]:
+            self.policy.command(b"auto")
+            self.assertEqual(self.policy.select(temp, sec), (100, ""))
+        self.assertEqual(self.policy.select(36, 28), (80, ""))
+        self.assertEqual(self.policy.select(40, 29), (100, ""))
+
+    def test_commands_manual_and_emergency(self):
+        self.assertEqual(daemon["LEVELS"], cli["LEVELS"])
+        for index, level in enumerate(cli["LEVELS"], start=1):
+            self.policy.command(str(index).encode())
+            self.assertEqual(self.policy.select(45, 0), (level, ""))
+        self.policy.command(b"1")
+        self.policy.command(b"90")
+        self.assertEqual(self.policy.select(64, 1), (25, ""))
+        self.assertEqual(self.policy.select(65, 2)[0], 100)
+        self.policy.command(b"2")
+        self.assertEqual(self.policy.select(64, 18)[0], 100)
+        self.assertEqual(self.policy.select(63, 20)[0], 100)
+        self.assertEqual(self.policy.select(60, 34)[0], 100)
+        self.assertEqual(self.policy.select(60, 35), (37.5, ""))
+        self.policy.command(b"auto")
+        self.assertEqual(self.policy.select(41, 36), (100, ""))
+
+
+class HardwareTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "fan1_input").write_text("12345\n")
+        self.pwm = self.root / "pwm1"
+        self.pwm.write_text("95\n")
+        self.nvml = Mock()
+        self.nvml.read.return_value = [dict(temp=25, uuid="A"), dict(temp=41, uuid="B")]
+        self.expected = set()
+        self.policy = daemon["Policy"](config())
+
+    def tick(self):
+        fn = daemon["tick"]
+        with patch.dict(fn.__globals__, controller=lambda: self.root):
+            return fn(self.policy, self.nvml, self.expected)
+
+    def test_hottest_and_missing_gpu(self):
+        self.assertEqual(self.tick()["temperature"], 41)
+        self.assertEqual(self.pwm.read_text(), "1\n")
+        self.policy.command(b"1")
+        self.assertEqual(self.tick()["level"], 25)
+        self.nvml.read.return_value.pop()
+        self.assertIn("GPU missing", self.tick()["problem"])
+        self.assertEqual(self.pwm.read_text(), "1\n")
+        self.nvml.read.return_value.append(dict(temp=25, uuid="B"))
+        self.assertEqual(self.tick()["problem"], "Safety hold")
+
+    def test_sensor_faults(self):
+        self.policy.command(b"1")
+        self.nvml.read.side_effect = RuntimeError("NVML error")
+        (self.root / "fan1_input").write_text("0")
+        state = self.tick()
+        self.assertIn("NVML error", state["problem"])
+        self.assertIn("stalled", state["problem"])
+        self.assertEqual(self.pwm.read_text(), "1\n")
+
+    def test_unreadable_pwm_falls_back_to_full_speed(self):
+        self.pwm.write_text("unavailable")
+        with self.assertRaises(ValueError):
+            daemon["set_pwm"](self.root, 127)
+        self.assertEqual(self.pwm.read_text(), "1\n")
+
+    def test_failed_write_and_bounds(self):
+        with patch.object(Path, "write_text") as write:
+            with self.assertRaisesRegex(RuntimeError, "mismatch"):
+                daemon["set_pwm"](self.root, 127)
+            write.assert_called_with("1\n")
+        for value in (0, 192, 255):
+            with self.assertRaises(ValueError):
+                daemon["set_pwm"](self.root, value)
+
+    def test_start_outside_service_rejected_before_io(self):
+        import os
+        import sys
+        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["daemon.py"]), \
+                patch.object(sys, "stderr"), patch.object(os, "geteuid", return_value=0), \
+                patch.dict(daemon["main"].__globals__, controller=Mock(side_effect=AssertionError)):
+            with self.assertRaises(SystemExit):
+                daemon["main"]()
+
+
+class PanelTest(unittest.TestCase):
+    def setUp(self):
+        self.state = dict(mode="auto", manual=62.5, rpm=11157, pwm=95, level=62.5,
+                          temperature=33, interval=2, problem="",
+                          gpus=[dict(index=i, name="Tesla P100", temp=33,
+                                     watts=175, limit=250, usage=80) for i in range(8)])
+        self.win = Mock(encoding="utf-8")
+        self.win.getmaxyx.return_value = (20, 60)
+
+    def test_render(self):
+        for height, width in ((20, 60), (24, 80), (40, 160)):
+            self.win.getmaxyx.return_value = height, width
+            def draw(y, x, text, *_):
+                self.assertTrue(0 <= y < height)
+                self.assertTrue(0 <= x <= width - len(text))
+
+            self.win.addstr.side_effect = draw
+            self.win.addnstr.side_effect = lambda y, x, text, n, *_: draw(y, x, text[:n])
+            with patch.object(curses, "has_colors", return_value=False):
+                cli["panel"](self.win, self.state, None, 99, "")
+        self.win.refresh.assert_called()
+
+    def test_arrows_cancel_and_confirm(self):
+        send = Mock()
+        keys = [curses.KEY_DOWN, curses.KEY_LEFT, 27, 10,
+                curses.KEY_DOWN, curses.KEY_RIGHT, 10, ord("q")]
+        self.win.getch.side_effect = keys
+        with ExitStack() as stack:
+            for name in ("has_colors", "curs_set", "set_escdelay"):
+                stack.enter_context(patch.object(curses, name, return_value=False))
+            stack.enter_context(patch.dict(cli["run"].__globals__, status=lambda: self.state, send=send))
+            cli["run"](self.win)
+        send.assert_called_once_with("manual", 75)
+
+
+if __name__ == "__main__":
+    unittest.main()

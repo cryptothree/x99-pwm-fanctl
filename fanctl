@@ -1,0 +1,207 @@
+#!/usr/bin/python3 -IB
+"""SSH monitor and control panel for fanctl."""
+
+import curses as ui
+import json
+from pathlib import Path
+import socket
+import sys
+import time
+
+RUN = Path("/run/fanctl")
+LEVELS = (25, 37.5, 50, 62.5, 75, 87.5, 100)
+
+
+def status():
+    try:
+        state = json.loads((RUN / "status.json").read_text())
+    except FileNotFoundError:
+        raise RuntimeError("No service data. Check systemctl status fanctl.") from None
+    age = time.monotonic() - state["sampled"]
+    if not 0 <= age <= 3 * state["interval"] + 2:
+        raise RuntimeError("Sensor data stale. Check systemctl status fanctl.")
+    return state
+
+
+def send(mode, level):
+    data = b"auto" if mode == "auto" else str(LEVELS.index(level) + 1).encode()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+        client.settimeout(0.5)
+        client.sendto(data, str(RUN / "control.sock"))
+
+
+def metric(value, unit):
+    return "--" if value is None else f"{value:.0f}{unit}"
+
+
+def print_status(state):
+    for card in state["gpus"]:
+        print(f"GPU {card['index']}  {card['name']}  {card['temp']} C  "
+              f"{metric(card['watts'], ' W')}  {metric(card['usage'], '%')}")
+    print(f"fan1: {metric(state['rpm'], ' RPM')} | {state['level']:g}% | PWM {state['pwm']}/255"
+          f" | {state['mode'].upper()} | max {metric(state['temperature'], ' C')}")
+    if state["problem"]:
+        raise RuntimeError("SAFETY: " + state["problem"])
+
+
+def color(n):
+    return ui.color_pair(n) if ui.has_colors() else 0
+
+
+def panel(win, s, pending, offset, message):
+    height, cols = win.getmaxyx()
+    width = min(cols - 2, 94)
+    left = (cols - width) // 2
+    win.erase()
+    if height < 20 or width < 58:
+        win.addnstr(0, 0, "Resize to 60x20 or larger. Q: quit", max(0, cols - 1))
+        win.refresh()
+        return 0
+
+    cards = s["gpus"]
+    visible = min(max(1, len(cards)), (height - 18) // 2)
+    offset = min(max(0, offset), max(0, len(cards) - visible))
+    top = (height - 18 - 2 * visible) // 2
+    unicode = win.encoding.lower().replace("-", "") == "utf8"
+    tl, tr, bl, br, side, line, fill, rest, arrow = "╭╮╰╯│─█░▸" if unicode else "++++|-#->"
+    degree = "°C" if unicode else " C"
+    accent, green, amber, red = [color(n) | ui.A_BOLD for n in range(1, 5)]
+    dim = ui.A_DIM
+    problem = s["problem"]
+
+    def put(y, x, text, style=0):
+        win.addnstr(top + y, left + x, text, width - x - 1, style)
+
+    def right(y, text, style=0):
+        put(y, width - len(text) - 3, text, style)
+
+    def box(y, rows, title):
+        win.addstr(top + y, left, tl + line * (width - 2) + tr, dim)
+        for i in range(y + 1, y + rows + 1):
+            win.addstr(top + i, left, side, dim)
+            win.addstr(top + i, left + width - 1, side, dim)
+        win.addstr(top + y + rows + 1, left, bl + line * (width - 2) + br, dim)
+        put(y, 3, " " + title + " ", accent)
+
+    def bar(y, x, size, pct, style):
+        n = max(0, min(size, round(size * pct / 100)))
+        put(y, x, fill * n, style)
+        put(y, x + n, rest * (size - n), dim)
+
+    peak = s["temperature"]
+    put(0, 1, "fanctl  /  " + socket.gethostname()[:18], ui.A_BOLD)
+    right(0, f"{'SAFETY' if problem else s['mode'].upper()}   |   {s['interval']}s", red if problem else green)
+    box(1, 2 * visible, "GPU")
+    right(1, " MAX " + metric(peak, degree) + " ", amber if peak and peak >= 55 else green)
+    if not cards:
+        put(2, 3, "GPU telemetry unavailable", red)
+    for i, card in enumerate(cards[offset:offset+visible]):
+        y = 2 + 2*i
+        temp = card["temp"]
+        tone = red if temp >= 65 else amber if temp >= 50 else green
+        put(y, 3, f"{card['index']}  {card['name'][:width - 21]}", ui.A_BOLD)
+        right(y, f"{temp}{degree}", tone)
+        bar(y+1, 6, width-38, temp * 100 / 80, tone)
+        right(y+1, f"{metric(card['watts'], ' W')} / {metric(card['limit'], ' W')}   GPU {metric(card['usage'], '%')}", dim)
+    if len(cards) > visible:
+        right(2+2*visible, f" PgUp/PgDn  {offset+1}-{offset+visible}/{len(cards)} ", accent)
+
+    y = 4 + 2*visible
+    box(y, 3, "FAN 1")
+    rpm = s["rpm"]
+    put(y+1, 3, f"{rpm:,} RPM" if rpm else "NO RPM", ui.A_BOLD if rpm else red)
+    right(y+1, f"{s['level']:g}%   PWM {s['pwm']}/255", accent)
+    bar(y+2, 3, width-6, s["level"], red if problem else accent)
+    put(y+3, 3, "Control temperature", dim)
+    right(y+3, metric(peak, degree), ui.A_BOLD)
+
+    y += 6
+    box(y, 4, "CONTROL")
+    selected, level = pending or (s["mode"], s["manual"])
+    for i, (mode, label) in enumerate((("auto", "Automatic"), ("manual", "Manual"))):
+        chosen = selected == mode
+        put(y+i+1, 3, (arrow + " " if chosen else "  ") + label, accent if chosen else 0)
+        if s["mode"] == mode:
+            active = "ACTIVE" if mode == "auto" else f"{s['manual']:g}%  ACTIVE"
+            right(y+i+1, "OVERRIDDEN" if problem else active, red if problem else green)
+    put(y+4, 5, "Manual level", dim)
+    right(y+4, f"<  {level:5g}%  >", accent if selected == "manual" else dim)
+    hint = message or ("Enter to confirm selection" if pending else "Live   /   Q closes the panel only")
+    put(y+6, 2, "SAFETY: " + problem if problem else hint, red if problem else amber if message else dim)
+    put(y+7, 2, "Up/Down mode   Left/Right level   Enter set   Esc undo   Q quit"
+        if width >= 67 else "Up/Dn mode  L/R level  Enter set  Esc undo  Q quit", dim)
+    win.refresh()
+    return offset
+
+
+def run(win):
+    if ui.has_colors():
+        try:
+            ui.use_default_colors()
+            bg = -1
+        except ui.error:
+            bg = ui.COLOR_BLACK
+        for n, fg in enumerate((ui.COLOR_CYAN, ui.COLOR_GREEN, ui.COLOR_YELLOW, ui.COLOR_RED), 1):
+            ui.init_pair(n, fg, bg)
+    try:
+        ui.curs_set(0)
+    except ui.error:
+        pass
+    win.timeout(500)
+    ui.set_escdelay(80)
+    pending = None
+    offset = 0
+    message, until = "", 0
+    while True:
+        state = status()
+        if time.monotonic() >= until:
+            message = ""
+        try:
+            offset = panel(win, state, pending, offset, message)
+        except ui.error:
+            # The terminal may have resized mid-draw. Retry on the next refresh.
+            pass
+        key = win.getch()
+        if key in (ord("q"), ord("Q")):
+            return
+        if key in (-1, ui.KEY_RESIZE):
+            continue
+        if key == 27 or win.getmaxyx()[0] < 20 or win.getmaxyx()[1] < 60:
+            pending, message = None, ""
+            continue
+        mode, level = pending or (state["mode"], state["manual"])
+        if key in (ui.KEY_PPAGE, ui.KEY_NPAGE):
+            offset += 1 if key == ui.KEY_NPAGE else -1
+        elif key in (ui.KEY_UP, ui.KEY_DOWN):
+            pending = ("auto" if key == ui.KEY_UP else "manual", level)
+            message = ""
+        elif key in (ui.KEY_LEFT, ui.KEY_RIGHT) and mode == "manual":
+            step = 1 if key == ui.KEY_RIGHT else -1
+            pending = (mode, LEVELS[max(0, min(len(LEVELS)-1, LEVELS.index(level) + step))])
+            message = ""
+        elif key in (10, 13, ui.KEY_ENTER) and pending:
+            try:
+                send(*pending)
+                message = "Requested " + (f"{level:g}% manual" if mode == "manual" else "auto")
+            except PermissionError:
+                message = "Read only: control requires membership in sudo."
+            except OSError as error:
+                message = str(error)
+            pending = None
+            until = time.monotonic() + state["interval"] + 1
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["status"] or (not sys.argv[1:] and not sys.stdout.isatty()):
+            print_status(status())
+        elif sys.argv[1:] in (["--help"], ["-h"]):
+            print("Usage: fanctl [status]")
+        elif sys.argv[1:]:
+            sys.exit("Usage: fanctl [status]")
+        else:
+            ui.wrapper(run)
+    except KeyboardInterrupt:
+        pass
+    except (OSError, RuntimeError, ValueError, ui.error) as error:
+        sys.exit(f"fanctl: {error}")

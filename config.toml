@@ -1,0 +1,11 @@
+# The hottest NVIDIA GPU sets the speed of the shared fan1 channel.
+poll_seconds = 2
+hysteresis_c = 2
+cooldown_seconds = 15
+
+# AUTO: [GPU temperature (C), fan setting (%)]. Interpolate linearly between points.
+# The external controller on this X99 inverts PWM: full speed is 1, not 255.
+curve = [[25, 25], [30, 50], [35, 75], [40, 100]]
+
+# This limit also applies in manual mode. Missing GPUs and sensor faults trigger full speed.
+emergency_c = 65
