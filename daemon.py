@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IB
-"""X99 / NCT6798 fan controller. The external PWM controller is inverted."""
+"""X99 / NCT6798 fan controller with configurable PWM polarity."""
 
 import argparse
 import ctypes as c
@@ -19,7 +19,6 @@ CONFIG = Path(__file__).resolve().with_name("config.toml")
 HWMON = Path("/sys/class/hwmon")
 RUN = Path("/run/fanctl")
 SOCKET = RUN / "control.sock"
-FULL_PWM = 1
 LEVELS = (25, 37.5, 50, 62.5, 75, 87.5, 100)
 
 
@@ -82,15 +81,23 @@ class NVML:
         return rows
 
 
+def fan_settings(channel, inverted):
+    if type(channel) is not int or channel < 1:
+        raise ValueError("fan_channel must be a positive integer")
+    if type(inverted) is not bool:
+        raise ValueError("pwm_inverted must be true or false")
+    return {"fan_channel": channel, "pwm_inverted": inverted}
+
+
 def load_config(path=CONFIG):
     with path.open("rb") as source:
         config = tomllib.load(source)
-    config.setdefault("fan_channel", 1)
-    if type(config["fan_channel"]) is not int or config["fan_channel"] < 1:
-        raise ValueError("fan_channel must be a positive integer")
+    # Earlier versions always used inverted PWM.
+    fan = fan_settings(config.get("fan_channel", 1), config.get("pwm_inverted", True))
+    config.update(fan)
     bounds = {"poll_seconds": (1, 3), "cooldown_seconds": (0, 120),
               "hysteresis_c": (0, 5), "emergency_c": (40, 70)}
-    if config.keys() != bounds.keys() | {"curve", "fan_channel"}:
+    if config.keys() != bounds.keys() | fan.keys() | {"curve"}:
         raise ValueError("Missing or unknown config key")
     for name, (low, high) in bounds.items():
         if type(config[name]) is not int or not low <= config[name] <= high:
@@ -110,18 +117,21 @@ def load_config(path=CONFIG):
     return config
 
 
-def save_channel(path, config, channel):
+def save_fan_settings(path, config, settings):
     # tomllib is read-only. Preserve comments and validate the edited file before replacing it.
-    text, count = re.subn(r"(?m)^([ \t]*fan_channel[ \t]*=[ \t]*)[^#\s]+",
-                          lambda m: m[1] + str(channel), path.read_text())
-    if not count:
-        text = f"fan_channel = {channel}\n" + text
+    text = path.read_text()
+    for key, value in settings.items():
+        literal = str(value).lower()
+        text, count = re.subn(rf"(?m)^([ \t]*{key}[ \t]*=[ \t]*)[^#\s]+",
+                              rf"\g<1>{literal}", text)
+        if not count:
+            text = f"{key} = {literal}\n" + text
     with NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
         draft = Path(tmp.name)
         try:
             tmp.write(text)
             tmp.flush()
-            if load_config(draft) != {**config, "fan_channel": channel}:
+            if load_config(draft) != {**config, **settings}:
                 raise ValueError("Unexpected configuration change")
             draft.chmod(path.stat().st_mode & 0o777)
             draft.replace(path)
@@ -138,9 +148,12 @@ def interpolate(points, temp):
     return 100
 
 
-def to_pwm(level):
-    # Verified on this external controller: PWM 1 is full speed, 95 is the 62.5% setting.
-    return max(FULL_PWM, int(255 * (100 - level) / 100))
+def to_pwm(level, inverted):
+    if not 25 <= level <= 100:
+        raise ValueError("Fan level must be in 25..100")
+    # Avoid both endpoints. The NCT6775 driver can report manual PWM 255 as disabled.
+    duty = 100 - level if inverted else level
+    return min(254, max(1, int(255 * duty / 100)))
 
 
 class Policy:
@@ -231,27 +244,42 @@ class Fan:
             raise RuntimeError(f"fan{self.channel} stalled or no tachometer signal")
         return rpm
 
-    def set_pwm(self, target):
-        if not FULL_PWM <= target <= to_pwm(25):
-            raise ValueError("Invalid PWM")
+    def set_level(self, level, *, inverted):
+        target = to_pwm(level, inverted)
         self.check_mode()
         try:
-            if int(self.pwm.read_text()) == target:
-                return
-            self.pwm.write_text(f"{target}\n")
             if int(self.pwm.read_text()) != target:
-                raise RuntimeError("PWM readback mismatch")
+                self.pwm.write_text(f"{target}\n")
+                if int(self.pwm.read_text()) != target:
+                    raise RuntimeError("PWM readback mismatch")
+            return target
         except (OSError, ValueError, RuntimeError):
             # Manual PWM is already verified. Request full speed even if readback fails.
-            self.pwm.write_text(f"{FULL_PWM}\n")
+            self.pwm.write_text(f"{to_pwm(100, inverted)}\n")
             raise
 
 
-def select_channel(root, default):
+def prompt_choice(prompt, choices, default):
+    hint = f" [{default}]" if default in choices else ""
+    while True:
+        try:
+            choice = input(f"{prompt}{hint} (q to cancel): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("Fan selection cancelled") from None
+        if choice == "q":
+            raise SystemExit("Fan selection cancelled")
+        if not choice:
+            choice = default
+        if choice in choices:
+            return choices[choice]
+        print("Choose one of: " + ", ".join(choices))
+
+
+def select_fan(root, config):
     channels = sorted(int(m[1]) for p in root.glob("fan*_input")
                       if (m := re.fullmatch(r"fan([1-9]\d*)_input", p.name)))
     available = {}
-    print("NCT6798 channels (read-only). Only select a verified inverted PWM controller.")
+    print("NCT6798 channels (read-only). Verify the channel and polarity before proceeding.")
     for channel in channels:
         fan = Fan(root, channel)
         label = f"  fan{channel}"
@@ -266,18 +294,12 @@ def select_channel(root, default):
         available[str(channel)] = channel
     if not available:
         raise RuntimeError("No usable fan channel. Check RPM feedback and manual PWM mode.")
-    fallback = str(default) if str(default) in available else ""
-    hint = f" [{fallback}]" if fallback else ""
-    while True:
-        try:
-            choice = input(f"Fan channel{hint} (q to cancel): ").strip() or fallback
-        except (EOFError, KeyboardInterrupt):
-            raise SystemExit("Fan selection cancelled") from None
-        if choice.lower() == "q":
-            raise SystemExit("Fan selection cancelled")
-        if choice in available:
-            return available[choice]
-        print("Select an available channel: " + ", ".join(available))
+    channel = prompt_choice("Fan channel", available, str(config["fan_channel"]))
+    print(f"  Inverted: lower PWM runs faster (100% = {to_pwm(100, True)})")
+    print(f"  Normal:   higher PWM runs faster (100% = {to_pwm(100, False)})")
+    inverted = prompt_choice("Invert PWM? (y/n)", {"y": True, "yes": True, "n": False, "no": False},
+                             "y" if config["pwm_inverted"] else "n")
+    return fan_settings(channel, inverted)
 
 
 def notify(message):
@@ -309,9 +331,9 @@ def tick(policy, nvml, expected):
         level = 100
     else:
         level, problem = policy.select(temp, time.monotonic())
-    pwm = to_pwm(level)
-    fan.set_pwm(pwm)
-    return dict(fan_channel=fan.channel, mode=policy.mode, manual=policy.manual,
+    inverted = policy.cfg["pwm_inverted"]
+    pwm = fan.set_level(level, inverted=inverted)
+    return dict(fan_channel=fan.channel, pwm_inverted=inverted, mode=policy.mode, manual=policy.manual,
                 level=level, pwm=pwm, rpm=rpm,
                 temperature=temp, gpus=rows, problem=problem, interval=policy.cfg["poll_seconds"],
                 sampled=time.monotonic())
@@ -359,7 +381,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--check", action="store_true", help="read-only hardware and config check")
-    options.add_argument("--select-fan", action="store_true", help="check hardware and save the selected channel")
+    options.add_argument("--select-fan", action="store_true", help="select a fan channel and PWM polarity")
     options.add_argument("--failsafe", action="store_true", help="force verified high speed")
     args = parser.parse_args()
     inspect = args.check or args.select_fan
@@ -368,9 +390,15 @@ def main():
         if os.geteuid() != 0 or os.environ.get("RUNTIME_DIRECTORY") != str(RUN):
             parser.error("Use the installed systemd service")
         if args.failsafe:
-            # The config may have changed since startup. Only touch the channel we owned.
+            # Stop with the channel and polarity used at startup, not the edited config.
             if active.exists():
-                Fan(controller(), int(active.read_text())).set_pwm(FULL_PWM)
+                saved = json.loads(active.read_text())
+                # Older services saved only the channel number and always inverted PWM.
+                if type(saved) is int:
+                    saved = fan_settings(saved, True)
+                else:
+                    saved = fan_settings(saved["fan_channel"], saved["pwm_inverted"])
+                Fan(controller(), saved["fan_channel"]).set_level(100, inverted=saved["pwm_inverted"])
             return
     config = load_config(CONFIG)
     root = controller()
@@ -378,8 +406,8 @@ def main():
         fan = Fan(root, config["fan_channel"])
         if not fan.tach.is_file():
             raise RuntimeError(f"Missing {fan.tach.name}")
-        fan.set_pwm(FULL_PWM)
-        active.write_text(str(fan.channel))
+        fan.set_level(100, inverted=config["pwm_inverted"])
+        active.write_text(json.dumps(fan_settings(fan.channel, config["pwm_inverted"])))
     nvml = NVML()
     try:
         if inspect:
@@ -388,13 +416,17 @@ def main():
                 print(f"GPU {gpu['index']} {gpu['name']}: {gpu['temp']} C")
             peak = max(g["temp"] for g in rows)
             if args.select_fan:
-                channel = select_channel(root, config["fan_channel"])
-                save_channel(CONFIG, config, channel)
+                settings = select_fan(root, config)
+                save_fan_settings(CONFIG, config, settings)
+                config.update(settings)
+                channel = config["fan_channel"]
                 print(f"Selected fan{channel} / pwm{channel} in {CONFIG}")
             else:
                 fan = Fan(root, config["fan_channel"])
                 fan.check_mode()
                 print(f"fan{fan.channel}: {fan.read_rpm()} RPM, PWM {int(fan.pwm.read_text())}/255")
+            inverted = config["pwm_inverted"]
+            print(f"PWM polarity: {'inverted' if inverted else 'normal'} (100% = {to_pwm(100, inverted)})")
             print(f"Auto target: {interpolate(config['curve'], peak):g}% | PWM unchanged")
         else:
             serve(config, nvml)

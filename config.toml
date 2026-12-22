@@ -1,5 +1,8 @@
 # The installer pairs fanN_input with pwmN on the selected hwmon channel.
 fan_channel = 1
+# true: lower PWM runs faster (maximum speed setting: 1).
+# false: higher PWM runs faster (maximum speed setting: 254).
+pwm_inverted = true
 
 # The hottest NVIDIA GPU sets the speed of the shared fans.
 poll_seconds = 2
@@ -7,7 +10,6 @@ hysteresis_c = 2
 cooldown_seconds = 15
 
 # AUTO: [GPU temperature (C), fan setting (%)]. Interpolate linearly between points.
-# The external controller on this X99 inverts PWM: full speed is 1, not 255.
 curve = [[25, 25], [30, 50], [35, 75], [40, 100]]
 
 # This limit also applies in manual mode. Missing GPUs and sensor faults trigger full speed.

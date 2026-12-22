@@ -11,7 +11,7 @@ files=(fanctl daemon.py config.toml fanctl.service install.sh)
 
 die() { printf 'fanctl: %s\n' "$*" >&2; exit 1; }
 usage() {
-    printf '%s\n' 'sudo ./install.sh install             Select a fan, install and enable; do not start' \
+    printf '%s\n' 'sudo ./install.sh install             Select fan and PWM polarity, install and enable; do not start' \
         'sudo ./install.sh uninstall           Remove fanctl, keep config.toml' \
         'sudo ./install.sh uninstall --purge   Also remove config.toml'
 }

@@ -16,8 +16,13 @@ cli = runpy.run_path(str(BASE / "fanctl"))
 
 
 def config():
-    return dict(fan_channel=1, poll_seconds=2, cooldown_seconds=15, hysteresis_c=2, emergency_c=65,
+    return dict(fan_channel=1, pwm_inverted=True, poll_seconds=2, cooldown_seconds=15,
+                hysteresis_c=2, emergency_c=65,
                 curve=[[25, 25], [30, 50], [35, 75], [40, 100]])
+
+
+def config_text():
+    return "".join(f"{k} = {str(v).lower()}\n" for k, v in config().items())
 
 
 class PolicyTest(unittest.TestCase):
@@ -30,14 +35,14 @@ class PolicyTest(unittest.TestCase):
             cfg = Path(tmp) / "config.toml"
             for key, value in (("fan_channel", "0"), ("fan_channel", "-1"),
                                ("fan_channel", "true"), ("fan_channel", "2.0"),
+                               ("pwm_inverted", "1"), ("pwm_inverted", '"false"'),
                                ("poll_seconds", "0"), ("poll_seconds", "true"),
                                ("curve", "[[20, 100], [30, 25], [40, 100]]"),
                                ("curve", "[[20, 25], [40, 99]]"),
                                ("curve", "[[20, 25], [40, nan]]")):
                 with self.subTest(key=key, value=value):
-                    values = config()
-                    values[key] = value
-                    cfg.write_text("".join(f"{k} = {v}\n" for k, v in values.items()))
+                    cfg.write_text(config_text().replace(f"{key} = {str(config()[key]).lower()}",
+                                                         f"{key} = {value}"))
                     with self.assertRaises(ValueError):
                         daemon["load_config"](cfg)
 
@@ -46,8 +51,15 @@ class PolicyTest(unittest.TestCase):
         for temp, level, pwm in [(20, 25, 191), (30, 50, 127), (35, 75, 63),
                                  (37, 85, 38), (40, 100, 1), (50, 100, 1)]:
             self.assertEqual(self.policy.select(temp, 0), (level, ""))
-            self.assertEqual(daemon["to_pwm"](level), pwm)
-        self.assertEqual(daemon["to_pwm"](62.5), 95)
+            self.assertEqual(daemon["to_pwm"](level, True), pwm)
+        self.assertEqual(daemon["to_pwm"](62.5, True), 95)
+
+    def test_pwm_direction_and_endpoints(self):
+        for inverted, first, last in [(True, 191, 1), (False, 63, 254)]:
+            pwm = [daemon["to_pwm"](level, inverted) for level in range(25, 101)]
+            self.assertEqual((pwm[0], pwm[-1]), (first, last))
+            self.assertEqual(pwm, sorted(pwm, reverse=inverted))
+            self.assertTrue(all(1 <= value <= 254 for value in pwm))
 
     def test_decrease_requires_continuous_cooldown(self):
         for sec, temp in [(0, 47), (1, 38), (12, 39), (13, 38), (27, 36)]:
@@ -83,7 +95,7 @@ class HardwareTest(unittest.TestCase):
         self.root.mkdir()
         (self.root / "name").write_text("nct6798\n")
         self.cfg = self.run / "config.toml"
-        self.cfg.write_text("".join(f"{k} = {v}\n" for k, v in config().items()))
+        self.cfg.write_text(config_text())
         self.add_fan(1, 12345)
         self.pwm = self.root / "pwm1"
         self.nvml = Mock()
@@ -112,7 +124,7 @@ class HardwareTest(unittest.TestCase):
         self.add_fan(2, 4500)
         before = self.cfg.read_text().replace("fan_channel = 1", "fan_channel = 1  # external controller")
         self.cfg.write_text(before)
-        with patch("builtins.input", return_value="2"):
+        with patch("builtins.input", side_effect=["2", "Y"]):
             output = self.command("--select-fan")
         self.assertIn("12345 RPM", output)
         self.assertIn("4500 RPM", output)
@@ -127,11 +139,25 @@ class HardwareTest(unittest.TestCase):
 
     def test_default_and_reinstall(self):
         self.add_fan(2, 5000)
-        self.cfg.write_text(self.cfg.read_text().replace("fan_channel = 1\n", ""))
-        with patch("builtins.input", side_effect=["", "2", ""]):
+        self.cfg.write_text(config_text().replace("fan_channel = 1\npwm_inverted = true\n", ""))
+        self.assertTrue(daemon["load_config"](self.cfg)["pwm_inverted"])
+        with patch("builtins.input", side_effect=["", "", "2", "invalid", "no", "", ""]):
             self.assertIn("Selected fan1", self.command("--select-fan"))
+            self.assertIn("pwm_inverted = true", self.cfg.read_text())
             self.command("--select-fan")
             self.assertIn("Selected fan2", self.command("--select-fan"))
+            self.assertIn("pwm_inverted = false", self.cfg.read_text())
+            self.assertIn("normal (100% = 254)", self.command("--check"))
+        self.assertEqual((self.root / "pwm2").read_text(), "95\n")
+        self.assertEqual(self.pwm.read_text(), "95\n")
+
+    def test_cancel_polarity_does_not_save_either_choice(self):
+        self.add_fan(2, 5000)
+        before = self.cfg.read_bytes()
+        for cancel in ("q", EOFError, KeyboardInterrupt):
+            with patch("builtins.input", side_effect=["2", cancel]), self.assertRaises(SystemExit):
+                self.command("--select-fan")
+            self.assertEqual(self.cfg.read_bytes(), before)
 
     def test_invalid_candidates_do_not_trigger_fallback(self):
         self.add_fan(1, 0)
@@ -149,17 +175,41 @@ class HardwareTest(unittest.TestCase):
         with patch("builtins.input", side_effect=EOFError), self.assertRaises(SystemExit):
             self.command("--select-fan")
 
-    def test_shutdown_uses_active_channel_even_if_config_changes(self):
+    def test_shutdown_uses_active_channel_and_polarity_even_if_config_changes(self):
         self.add_fan(2, 4000)
-        with patch("builtins.input", return_value="2"):
+        with patch("builtins.input", side_effect=["2", "n"]):
             self.command("--select-fan")
         self.command()
-        self.assertEqual((self.root / "pwm2").read_text(), "1\n")
+        self.assertEqual((self.root / "pwm2").read_text(), "254\n")
         (self.root / "pwm2").write_text("127\n")
-        self.cfg.write_text("fan_channel = 1\n")
+        self.cfg.write_text(config_text())
         self.command("--failsafe")
-        self.assertEqual((self.root / "pwm2").read_text(), "1\n")
+        self.assertEqual((self.root / "pwm2").read_text(), "254\n")
         self.assertEqual(self.pwm.read_text(), "95\n")
+
+    def test_legacy_shutdown_uses_inverted_pwm(self):
+        (self.run / "fan-channel").write_text("1")
+        self.cfg.write_text(config_text().replace("true", "false"))
+        self.command("--failsafe")
+        self.assertEqual(self.pwm.read_text(), "1\n")
+
+    def test_normal_auto_manual_and_failsafe(self):
+        self.policy.cfg["pwm_inverted"] = False
+        self.policy.cfg["cooldown_seconds"] = 0
+        state = self.tick()
+        self.assertIs(state["pwm_inverted"], False)
+        self.assertEqual(self.pwm.read_text(), "254\n")
+        self.nvml.read.return_value[1]["temp"] = 35
+        self.assertEqual(self.tick()["pwm"], 191)
+        self.policy.command(b"1")
+        self.assertEqual(self.tick()["pwm"], 63)
+        self.nvml.read.return_value[1]["temp"] = 65
+        self.assertEqual(self.tick()["pwm"], 254)
+        self.nvml.read.return_value[1]["temp"] = 30
+        self.assertEqual(self.tick()["pwm"], 63)
+        self.nvml.read.side_effect = RuntimeError("NVML error")
+        self.assertEqual(self.tick()["pwm"], 254)
+        self.assertEqual(self.pwm.read_text(), "254\n")
 
     def test_mode_change_blocks_writes(self):
         self.add_fan(2, 4500, enabled=2)
@@ -190,19 +240,21 @@ class HardwareTest(unittest.TestCase):
         self.assertEqual(self.pwm.read_text(), "1\n")
 
     def test_unreadable_pwm_falls_back_to_full_speed(self):
-        self.pwm.write_text("unavailable")
-        with self.assertRaises(ValueError):
-            daemon["Fan"](self.root, 1).set_pwm(127)
-        self.assertEqual(self.pwm.read_text(), "1\n")
+        for inverted, full in [(True, 1), (False, 254)]:
+            self.pwm.write_text("unavailable")
+            with self.assertRaises(ValueError):
+                daemon["Fan"](self.root, 1).set_level(50, inverted=inverted)
+            self.assertEqual(self.pwm.read_text(), f"{full}\n")
 
     def test_failed_write_and_bounds(self):
-        with patch.object(Path, "write_text") as write:
-            with self.assertRaisesRegex(RuntimeError, "mismatch"):
-                daemon["Fan"](self.root, 1).set_pwm(127)
-            write.assert_called_with("1\n")
-        for value in (0, 192, 255):
-            with self.assertRaises(ValueError):
-                daemon["Fan"](self.root, 1).set_pwm(value)
+        for inverted, full in [(True, 1), (False, 254)]:
+            with patch.object(Path, "write_text") as write:
+                with self.assertRaisesRegex(RuntimeError, "mismatch"):
+                    daemon["Fan"](self.root, 1).set_level(50, inverted=inverted)
+                write.assert_called_with(f"{full}\n")
+            for value in (0, 24, 101, 255):
+                with self.assertRaises(ValueError):
+                    daemon["Fan"](self.root, 1).set_level(value, inverted=inverted)
 
     def test_start_outside_service_rejected_before_io(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["daemon.py"]), \
@@ -214,7 +266,7 @@ class HardwareTest(unittest.TestCase):
 
 class PanelTest(unittest.TestCase):
     def setUp(self):
-        self.state = dict(fan_channel=2, mode="auto", manual=62.5, rpm=11157, pwm=95, level=62.5,
+        self.state = dict(fan_channel=2, pwm_inverted=True, mode="auto", manual=62.5, rpm=11157, pwm=95, level=62.5,
                           temperature=33, interval=2, problem="",
                           gpus=[dict(index=i, name="Tesla P100", temp=33,
                                      watts=175, limit=250, usage=80) for i in range(8)])
@@ -234,9 +286,12 @@ class PanelTest(unittest.TestCase):
                 cli["panel"](self.win, self.state, None, 99, "")
         self.win.refresh.assert_called()
         self.assertTrue(any("FAN 2" in c.args[2] for c in self.win.addnstr.call_args_list))
+        self.assertTrue(any("INVERTED PWM" in c.args[2] for c in self.win.addnstr.call_args_list))
+        self.state["pwm_inverted"] = False
         with patch.object(sys, "stdout", io.StringIO()) as out:
             cli["print_status"](self.state)
             self.assertIn("fan2: 11157 RPM", out.getvalue())
+            self.assertIn("(normal)", out.getvalue())
 
     def test_arrows_cancel_and_confirm(self):
         send = Mock()

@@ -34,12 +34,16 @@ def metric(value, unit):
     return "--" if value is None else f"{value:.0f}{unit}"
 
 
+def polarity(state):
+    return "inverted" if state.get("pwm_inverted", True) else "normal"
+
+
 def print_status(state):
     for card in state["gpus"]:
         print(f"GPU {card['index']}  {card['name']}  {card['temp']} C  "
               f"{metric(card['watts'], ' W')}  {metric(card['usage'], '%')}")
     print(f"fan{state['fan_channel']}: {metric(state['rpm'], ' RPM')} | {state['level']:g}% | PWM {state['pwm']}/255"
-          f" | {state['mode'].upper()} | max {metric(state['temperature'], ' C')}")
+          f" ({polarity(state)}) | {state['mode'].upper()} | max {metric(state['temperature'], ' C')}")
     if state["problem"]:
         raise RuntimeError("SAFETY: " + state["problem"])
 
@@ -108,6 +112,7 @@ def panel(win, s, pending, offset, message):
 
     y = 4 + 2*visible
     box(y, 3, f"FAN {s['fan_channel']}")
+    right(y, f" {polarity(s).upper()} PWM ", accent)
     rpm = s["rpm"]
     put(y+1, 3, f"{rpm:,} RPM" if rpm else "NO RPM", ui.A_BOLD if rpm else red)
     right(y+1, f"{s['level']:g}%   PWM {s['pwm']}/255", accent)

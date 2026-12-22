@@ -4,7 +4,7 @@
 
 Control a shared set of fans on Ubuntu using the temperature of the hottest NVIDIA GPU. A systemd service manages the fans. Run `fanctl` over SSH to monitor GPU temperature, power draw, utilization, and fan RPM, or to switch between automatic and manual control. No desktop, virtual environment, or pip packages required.
 
-> **Use only with verified inverted PWM wiring.** This is not a general-purpose X99 fan controller. On the reference hardware, `pwm1=1` means full speed, `95` corresponds to the 62.5% setting, and `191` to 25%. Standard PWM controllers may behave in the opposite direction. Verify the channel, polarity, and lowest stable setting before installing or starting the service. The shutdown safeguard also depends on this polarity.
+> **Verify the PWM polarity before starting the service.** The default matches the inverted external controller on the reference X99. Choosing the wrong polarity can slow the fans down when the GPU gets hotter, including during emergency cooling and shutdown. The installer does not test the wiring or the lowest stable speed.
 
 ## Requirements
 
@@ -26,7 +26,16 @@ sudo ./install.sh install
 
 The installer reads the fan channels once and shows RPM, PWM, and any reason a channel is unavailable. Enter the channel number, press Enter for the default (initially `1`, then the saved channel), or type `q` to cancel. If the default is unavailable, you must choose an available channel explicitly. The scan does not change PWM and **cannot verify wiring or polarity**.
 
-The choice is saved as `fan_channel` in `/opt/fanctl/config.toml`. For example, `fan_channel = 2` pairs `fan2_input` with `pwm2`. Verify that both belong to your external controller. Check the installed configuration without writing PWM, then start the service:
+Next, answer `Invert PWM? (y/n)` based on how your controller responds. Press Enter to accept the displayed default (initially `y`, then the saved setting). Use `q` at either prompt to cancel without saving either selection.
+
+| Answer | `pwm_inverted` | Faster when PWM is | PWM at 100% |
+| --- | --- | --- | ---: |
+| `y` (inverted) | `true` | Lower | 1 |
+| `n` (normal) | `false` | Higher | 254 |
+
+Both settings are saved together in `/opt/fanctl/config.toml`. For example, `fan_channel = 2` pairs `fan2_input` with `pwm2`. The driver receives values from 1 to 254, never 0 or 255. AUTO, manual control, and the safeguards all use the same polarity. Older configurations without `pwm_inverted` retain inverted operation.
+
+Check the installed configuration and the reported polarity without writing PWM, then start the service:
 
 ```bash
 /usr/bin/python3 -IB /opt/fanctl/daemon.py --check
@@ -64,7 +73,7 @@ The service increases speed as soon as it detects a temperature rise. To reduce 
 
 A missing GPU, a failed temperature reading, or a tachometer fault triggers a full-speed request. When the service stops or crashes, systemd also attempts to set full speed rather than restore BIOS control. Software cannot guarantee fan rotation if the controller is inaccessible, the wiring is incorrect, or the hardware fails.
 
-To choose a different channel, stop the service first, then run `sudo /usr/bin/python3 -IB /opt/fanctl/daemon.py --select-fan`. You can also edit `/opt/fanctl/config.toml` directly. Check the configuration before restarting:
+To change the channel or PWM polarity, stop the service first, then run `sudo /usr/bin/python3 -IB /opt/fanctl/daemon.py --select-fan`. You can also edit `/opt/fanctl/config.toml` directly. Check the configuration before restarting:
 
 ```bash
 /usr/bin/python3 -IB /opt/fanctl/daemon.py --check
