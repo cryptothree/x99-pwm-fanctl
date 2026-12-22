@@ -24,30 +24,57 @@ check_link() {
     fi
 }
 
+require_stopped() {
+    local state
+    state=$(systemctl show --property=ActiveState --value fanctl.service) ||
+        die "Cannot verify fanctl.service state"
+    case "$state" in
+        inactive|failed) return 0 ;;
+        *) die "fanctl.service is $state. Run 'sudo systemctl stop fanctl' before installing." ;;
+    esac
+}
+
+cleanup_stage() {
+    rm -f -- "$stage/daemon.py" "$stage/config.toml"
+    rmdir -- "$stage"
+}
+
 install_app() {
-    local f
+    local f config="$source_dir/config.toml"
+    require_stopped
     for f in "${files[@]}"; do
         [[ -f $source_dir/$f && ! -L $source_dir/$f ]] || die "Missing or unsafe file: $f"
         if [[ $source_dir != "$base" && -e $base/$f && $f != config.toml ]]; then
             cmp -s "$source_dir/$f" "$base/$f" || die "Different file already exists: $base/$f"
         fi
     done
+
+    # Keep interactive selection and validation away from the installed files.
+    if [[ -f $base/config.toml ]]; then config="$base/config.toml"; fi
+    stage=$(mktemp -d)
+    trap cleanup_stage EXIT
+    install -m 644 "$source_dir/daemon.py" "$stage/daemon.py"
+    install -m 644 "$config" "$stage/config.toml"
+    systemd-analyze verify "$source_dir/fanctl.service"
+    /usr/bin/python3 -IB "$stage/daemon.py" --select-fan
+
+    # Someone may have started the service while the prompts were open.
+    require_stopped
     if [[ $source_dir != "$base" ]]; then
         install -d -m 755 -o root -g root "$base"
         for f in "${files[@]}"; do
-            if [[ -f $base/$f ]]; then continue; fi
+            if [[ $f == config.toml || -f $base/$f ]]; then continue; fi
             install -m 644 "$source_dir/$f" "$base/$f"
         done
     fi
     chown root:root "$base"
     chmod 755 "$base"
+    mv -fT -- "$stage/config.toml" "$base/config.toml"
     for f in "${files[@]}"; do
         chown root:root "$base/$f"
         chmod 644 "$base/$f"
     done
     chmod 755 "$base/fanctl" "$base/install.sh"
-    systemd-analyze verify "$base/fanctl.service"
-    /usr/bin/python3 -IB "$base/daemon.py" --select-fan
     if [[ ! -d /usr/local/bin ]]; then install -d /usr/local/bin; fi
     if [[ ! -L $cli ]]; then ln -s "$base/fanctl" "$cli"; fi
     systemctl daemon-reload

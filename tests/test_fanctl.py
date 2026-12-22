@@ -85,6 +85,19 @@ class PolicyTest(unittest.TestCase):
         self.policy.command(b"auto")
         self.assertEqual(self.policy.select(41, 36), (100, ""))
 
+    def test_mode_change_restarts_safety_hold_without_clearing_protection(self):
+        for first, second, expected in [(b"1", b"auto", 50), (b"auto", b"1", 25)]:
+            with self.subTest(first=first, second=second):
+                policy = daemon["Policy"](config())
+                policy.command(first)
+                policy.select(65, 0)
+                policy.select(60 if first == b"1" else 30, 2)
+                policy.command(second)
+                self.assertEqual(policy.select(30, 18), (100, "Safety hold"))
+                policy.command(second)
+                self.assertEqual(policy.select(30, 32), (100, "Safety hold"))
+                self.assertEqual(policy.select(30, 33), (expected, ""))
+
 
 class HardwareTest(unittest.TestCase):
     def setUp(self):
@@ -98,12 +111,15 @@ class HardwareTest(unittest.TestCase):
         self.cfg.write_text(config_text())
         self.add_fan(1, 12345)
         self.pwm = self.root / "pwm1"
+        self.gpus = [dict(index=0, name="GPU A", temp=25, uuid="A"),
+                     dict(index=1, name="GPU B", temp=41, uuid="B")]
         self.nvml = Mock()
-        self.nvml.read.return_value = [dict(index=0, name="GPU A", temp=25, uuid="A"),
-                                       dict(index=1, name="GPU B", temp=41, uuid="B")]
+        self.nvml.device_count.side_effect = lambda: len(self.gpus)
+        self.nvml.identify.side_effect = lambda i: (i, self.gpus[i]["uuid"])
+        self.nvml.telemetry.side_effect = lambda i, handle, uuid: self.gpus[i]
         self.enterContext(patch.dict(daemon["main"].__globals__, HWMON=self.run, RUN=self.run,
                                      CONFIG=self.cfg, NVML=lambda: self.nvml, serve=Mock()))
-        self.expected = set()
+        self.inventory = daemon["GPUInventory"](self.run)
         self.policy = daemon["Policy"](config())
 
     def add_fan(self, channel, rpm, mode=1, enabled=1):
@@ -118,7 +134,32 @@ class HardwareTest(unittest.TestCase):
             return out.getvalue()
 
     def tick(self):
-        return daemon["tick"](self.policy, self.nvml, self.expected)
+        return daemon["tick"](self.policy, self.nvml, self.inventory)
+
+    def test_unreadable_hwmon_names_do_not_block_cooling_or_shutdown(self):
+        # A directory raises OSError on read even when tests run as root.
+        (self.run / "hwmon0" / "name").mkdir(parents=True)
+        self.command()
+        self.policy.command(b"1")
+        self.assertEqual(self.tick()["pwm"], 191)
+        self.gpus[0]["temp"] = 70
+        self.tick()
+        self.assertEqual(self.pwm.read_text(), "1\n")
+        self.pwm.write_text("191\n")
+        self.command("--failsafe")
+        self.assertEqual(self.pwm.read_text(), "1\n")
+
+    def test_missing_or_duplicate_controller_blocks_writes(self):
+        other = self.run / "hwmon1"
+        other.mkdir()
+        (other / "name").write_text("nct6798\n")
+        with self.assertRaisesRegex(RuntimeError, "Expected one nct6798"):
+            self.tick()
+        (other / "name").write_text("nvme\n")
+        (self.root / "name").write_bytes(b"\xff")
+        with self.assertRaisesRegex(RuntimeError, "Expected one nct6798"):
+            self.tick()
+        self.assertEqual(self.pwm.read_text(), "95\n")
 
     def test_select_fan_then_check_and_control_only_that_channel(self):
         self.add_fan(2, 4500)
@@ -130,6 +171,7 @@ class HardwareTest(unittest.TestCase):
         self.assertIn("4500 RPM", output)
         self.assertEqual(self.cfg.read_text(), before.replace("fan_channel = 1", "fan_channel = 2"))
         self.assertIn("fan2: 4500 RPM", self.command("--check"))
+        self.assertFalse((self.run / "gpu-inventory.json").exists())
         self.assertEqual((self.root / "pwm2").read_text(), "95\n")
         self.policy = daemon["Policy"](daemon["load_config"](self.cfg))
         state = self.tick()
@@ -199,15 +241,15 @@ class HardwareTest(unittest.TestCase):
         state = self.tick()
         self.assertIs(state["pwm_inverted"], False)
         self.assertEqual(self.pwm.read_text(), "254\n")
-        self.nvml.read.return_value[1]["temp"] = 35
+        self.gpus[1]["temp"] = 35
         self.assertEqual(self.tick()["pwm"], 191)
         self.policy.command(b"1")
         self.assertEqual(self.tick()["pwm"], 63)
-        self.nvml.read.return_value[1]["temp"] = 65
+        self.gpus[1]["temp"] = 65
         self.assertEqual(self.tick()["pwm"], 254)
-        self.nvml.read.return_value[1]["temp"] = 30
+        self.gpus[1]["temp"] = 30
         self.assertEqual(self.tick()["pwm"], 63)
-        self.nvml.read.side_effect = RuntimeError("NVML error")
+        self.nvml.device_count.side_effect = RuntimeError("NVML error")
         self.assertEqual(self.tick()["pwm"], 254)
         self.assertEqual(self.pwm.read_text(), "254\n")
 
@@ -224,15 +266,90 @@ class HardwareTest(unittest.TestCase):
         self.assertEqual(self.pwm.read_text(), "1\n")
         self.policy.command(b"1")
         self.assertEqual(self.tick()["level"], 25)
-        self.nvml.read.return_value.pop()
+        self.gpus.pop()
         self.assertIn("GPU missing", self.tick()["problem"])
         self.assertEqual(self.pwm.read_text(), "1\n")
-        self.nvml.read.return_value.append(dict(temp=25, uuid="B"))
+        self.gpus.append(dict(temp=25, uuid="B"))
         self.assertEqual(self.tick()["problem"], "Safety hold")
+
+    def test_first_temperature_failure_keeps_both_gpus_across_restart(self):
+        def fail_first(index, handle, uuid):
+            saved = daemon["GPUInventory"](self.run)
+            self.assertEqual(saved.uuids, {"A", "B"})
+            if index == 0:
+                raise RuntimeError("Temperature unavailable")
+            return self.gpus[index]
+
+        self.gpus[1]["temp"] = 25
+        with patch.object(self.nvml, "telemetry", side_effect=fail_first):
+            state = self.tick()
+        self.assertEqual(state["level"], 100)
+        self.assertIn("Temperature unavailable", state["problem"])
+        self.assertEqual(state["gpus"], [self.gpus[1]])
+
+        self.inventory = daemon["GPUInventory"](self.run)
+        self.policy = daemon["Policy"](config())
+        self.policy.command(b"1")
+        missing = self.gpus.pop(0)
+        for now in (2, 18):
+            with patch("time.monotonic", return_value=now):
+                state = self.tick()
+                self.assertIn("GPU missing", state["problem"])
+                self.assertEqual(state["level"], 100)
+        # Reordered devices are valid. Only healthy samples count toward cooldown.
+        self.gpus.append(missing)
+        for now, level in ((30, 100), (44, 100), (45, 25)):
+            with patch("time.monotonic", return_value=now):
+                self.assertEqual(self.tick()["level"], level)
+
+    def test_first_uuid_failure_preserves_count_and_other_uuids(self):
+        failure = RuntimeError("UUID unavailable")
+        with patch.object(self.nvml, "identify", side_effect=[failure, (1, "B")]):
+            state = self.tick()
+        self.assertIn("UUID unavailable", state["problem"])
+        self.assertEqual(state["level"], 100)
+        self.inventory = daemon["GPUInventory"](self.run)
+        self.assertEqual(self.inventory.max_count, 2)
+        self.assertEqual(self.inventory.uuids, {"B"})
+        self.gpus.pop(0)
+        self.gpus[0]["temp"] = 25
+        self.policy = daemon["Policy"](config())
+        self.assertEqual(self.tick()["level"], 100)
+
+    def test_changed_uuid_at_same_count_and_legacy_inventory(self):
+        (self.run / "gpu-uuids").write_text("A\nC")
+        self.inventory = daemon["GPUInventory"](self.run)
+        self.policy.command(b"1")
+        self.assertIn("GPU missing", self.tick()["problem"])
+        self.assertEqual(self.pwm.read_text(), "1\n")
+        saved = daemon["GPUInventory"](self.run)
+        self.assertEqual(saved.uuids, {"A", "B", "C"})
+        self.assertEqual(saved.max_count, 2)
+
+    def test_empty_duplicate_and_missing_gpu_ids_trigger_protection(self):
+        for ids in ([], [""], ["A", "A"]):
+            with self.subTest(ids=ids):
+                self.gpus = [dict(temp=25, uuid=uuid) for uuid in ids]
+                state = self.tick()
+                self.assertTrue(state["problem"])
+                self.assertEqual(state["level"], 100)
+
+    def test_inventory_save_failure_retries_without_forgetting_count(self):
+        self.policy.command(b"1")
+        with patch.object(Path, "replace", side_effect=OSError("Save failed")):
+            state = self.tick()
+        self.assertIn("Save failed", state["problem"])
+        self.assertEqual(state["level"], 100)
+        self.gpus.pop()
+        self.assertIn("GPU missing", self.tick()["problem"])
+        self.assertEqual(daemon["GPUInventory"](self.run).max_count, 2)
+        with patch.object(Path, "replace") as replace:
+            self.assertEqual(self.tick()["level"], 100)
+            replace.assert_not_called()
 
     def test_sensor_faults(self):
         self.policy.command(b"1")
-        self.nvml.read.side_effect = RuntimeError("NVML error")
+        self.nvml.device_count.side_effect = RuntimeError("NVML error")
         (self.root / "fan1_input").write_text("0")
         state = self.tick()
         self.assertIn("NVML error", state["problem"])

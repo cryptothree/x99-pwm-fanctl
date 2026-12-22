@@ -35,6 +35,8 @@ If the channel is unavailable in the installer, check that `pwmN_mode` and `pwmN
 
 ## Check and install
 
+If the service is already running, stop it with `sudo systemctl stop fanctl` before reinstalling. The installer will not stop it for you. It checks the service state before prompting and again before installation. Cancelling either prompt leaves the installation directory untouched.
+
 Clone the repository into your home directory and run the installer:
 
 ```bash
@@ -89,9 +91,11 @@ By default, the service samples every 2 seconds. AUTO interpolates linearly betw
 | --- | ---: | ---: | ---: | ---: |
 | AUTO | 25% | 50% | 75% | 100% |
 
-By default, AUTO increases speed on the next sample and waits until the temperature stays at least 2°C below the current control reference for 15 seconds before reducing speed. MANUAL bypasses the curve, but the service still requests maximum speed at the emergency threshold (65°C by default).
+By default, AUTO increases speed on the next sample and waits until the temperature stays at least 2°C below the current control reference for 15 seconds before reducing speed. MANUAL bypasses the curve, but the service still requests maximum speed at the emergency threshold (65°C by default). Switching modes during a safety hold restarts the cooldown under the new mode's temperature threshold.
 
-A missing GPU, a failed temperature reading, or a tachometer fault triggers a full-speed request. When the service stops or crashes, systemd also attempts to set full speed rather than restore BIOS control. Software cannot guarantee fan rotation if the controller is inaccessible, the wiring is incorrect, or the hardware fails.
+A missing GPU, a failed GPU identification or temperature reading, or a tachometer fault triggers a full-speed request. The service records the highest GPU count reported by the driver and all known UUIDs before reading temperatures. A service restart preserves this inventory. A reboot or an explicit stop followed by a start resets it. The service cannot detect a GPU the driver never reports.
+
+When the service stops or crashes, systemd also attempts to set full speed rather than restore BIOS control. Software cannot guarantee fan rotation if the controller is inaccessible, the wiring is incorrect, or the hardware fails.
 
 To change the channel or PWM polarity, stop the service first, then run `sudo /usr/bin/python3 -IB /opt/fanctl/daemon.py --select-fan`. You can also edit `/opt/fanctl/config.toml` directly. Check the configuration before restarting:
 

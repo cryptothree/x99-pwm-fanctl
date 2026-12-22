@@ -56,29 +56,89 @@ class NVML:
         if code:
             raise RuntimeError(f"{func.__name__}: NVML error {code}")
 
-    def read(self):
+    def device_count(self):
         count = c.c_uint()
         self.check(self.count, c.byref(count))
-        if not count.value:
+        return count.value
+
+    def identify(self, index):
+        handle = c.c_void_p()
+        self.check(self.device, index, c.byref(handle))
+        uuid = c.create_string_buffer(128)
+        self.check(self.uuid, handle, uuid, len(uuid))
+        return handle, uuid.value.decode()
+
+    def telemetry(self, index, handle, uuid):
+        name = c.create_string_buffer(128)
+        self.check(self.name, handle, name, len(name))
+        temp, power, limit, usage = c.c_uint(), c.c_uint(), c.c_uint(), Utilization()
+        self.check(self.temperature, handle, 0, c.byref(temp))
+        if not 0 < temp.value < 150:
+            raise RuntimeError(f"GPU {index} invalid temperature")
+        # Power and utilization are display-only; older GPUs may not report them.
+        return dict(index=index, name=name.value.decode(errors="replace"),
+                    uuid=uuid, temp=temp.value,
+                    watts=None if self.power(handle, c.byref(power)) else power.value / 1000,
+                    limit=None if self.limit(handle, c.byref(limit)) else limit.value / 1000,
+                    usage=None if self.usage(handle, c.byref(usage)) else usage.gpu)
+
+
+class GPUInventory:
+    """Remember GPUs across service restarts, but not an explicit stop or reboot."""
+
+    def __init__(self, directory=None):
+        self.max_count = 0
+        self.uuids = set()
+        self.dirty = False
+        self.path = directory / "gpu-inventory.json" if directory else None
+        if self.path and self.path.exists():
+            saved = json.loads(self.path.read_text())
+            self.max_count = saved["max_count"]
+            self.uuids = set(saved["uuids"])
+        elif directory and (directory / "gpu-uuids").exists():
+            # Older daemons stored only the UUIDs.
+            self.uuids = set((directory / "gpu-uuids").read_text().splitlines())
+            self.max_count = len(self.uuids)
+
+    def remember(self, count, visible=frozenset()):
+        if count > self.max_count or not visible <= self.uuids:
+            self.max_count = max(self.max_count, count)
+            self.uuids.update(visible)
+            self.dirty = True
+        if self.path and self.dirty:
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(dict(max_count=self.max_count, uuids=sorted(self.uuids))))
+            tmp.replace(self.path)
+            self.dirty = False
+
+    def read(self, nvml):
+        # Save the count even if the first handle or UUID lookup fails.
+        count = nvml.device_count()
+        if not count:
             raise RuntimeError("No NVIDIA GPU detected")
+        self.remember(count)
+        devices, visible, problems = [], set(), []
+        for index in range(count):
+            try:
+                handle, uuid = nvml.identify(index)
+                if not uuid or uuid in visible:
+                    raise RuntimeError(f"GPU {index} missing or duplicate UUID")
+                visible.add(uuid)
+                devices.append((index, handle, uuid))
+            except (OSError, RuntimeError, ValueError) as error:
+                problems.append(str(error) or f"GPU {index} identification failed")
+
+        # A failed temperature read must never erase evidence of a GPU.
+        self.remember(count, visible)
+        if count < self.max_count or self.uuids - visible:
+            problems.append("GPU missing")
         rows = []
-        for i in range(count.value):
-            handle = c.c_void_p()
-            self.check(self.device, i, c.byref(handle))
-            uuid, name = c.create_string_buffer(128), c.create_string_buffer(128)
-            self.check(self.uuid, handle, uuid, len(uuid))
-            self.check(self.name, handle, name, len(name))
-            temp, power, limit, usage = c.c_uint(), c.c_uint(), c.c_uint(), Utilization()
-            self.check(self.temperature, handle, 0, c.byref(temp))
-            if not 0 < temp.value < 150:
-                raise RuntimeError(f"GPU {i} invalid temperature")
-            # Power and utilization are display-only; older GPUs may not report them.
-            rows.append(dict(index=i, name=name.value.decode(errors="replace"),
-                             uuid=uuid.value.decode(), temp=temp.value,
-                             watts=None if self.power(handle, c.byref(power)) else power.value / 1000,
-                             limit=None if self.limit(handle, c.byref(limit)) else limit.value / 1000,
-                             usage=None if self.usage(handle, c.byref(usage)) else usage.gpu))
-        return rows
+        for index, handle, uuid in devices:
+            try:
+                rows.append(nvml.telemetry(index, handle, uuid))
+            except (OSError, RuntimeError, ValueError) as error:
+                problems.append(str(error) or f"GPU {index} telemetry failed")
+        return rows, "; ".join(problems)
 
 
 def fan_settings(channel, inverted):
@@ -166,14 +226,16 @@ class Policy:
         self.protected = False
 
     def command(self, data):
-        if data == b"auto" and self.mode != "auto":
+        previous_mode = self.mode
+        if data == b"auto":
             self.mode = "auto"
-            self.anchor = None
-            if not self.protected:
-                self.cool_since = None
         elif data in (b"1", b"2", b"3", b"4", b"5", b"6", b"7"):
             self.mode = "manual"
             self.manual = LEVELS[int(data) - 1]
+        if self.mode != previous_mode:
+            # Each mode has its own release threshold. Keep protection active.
+            self.anchor = None
+            self.cool_since = None
 
     def protect(self):
         self.protected = True
@@ -218,10 +280,17 @@ class Policy:
 
 
 def controller():
-    matches = [p.parent.resolve() for p in HWMON.glob("hwmon*/name")
-               if p.read_text().strip() == "nct6798"]
+    matches = []
+    for device in HWMON.glob("hwmon*"):
+        try:
+            name = (device / "name").read_bytes().strip()
+        except OSError:
+            # A failed or disappearing sensor must not block fan control.
+            continue
+        if name == b"nct6798":
+            matches.append(device.resolve())
     if len(matches) != 1:
-        raise RuntimeError("Expected one nct6798 controller")
+        raise RuntimeError(f"Expected one nct6798 controller, found {len(matches)}")
     return matches[0]
 
 
@@ -309,17 +378,13 @@ def notify(message):
             sock.sendto(message.encode(), address.replace("@", "\0", 1) if address.startswith("@") else address)
 
 
-def tick(policy, nvml, expected):
+def tick(policy, nvml, inventory):
     fan = Fan(controller(), policy.cfg["fan_channel"])
     rpm, rows, problem = None, [], ""
     try:
-        rows = nvml.read()
-        visible = {row["uuid"] for row in rows}
-        if not visible or not all(visible) or len(visible) != len(rows) or expected - visible:
-            raise RuntimeError("GPU missing or unidentified")
-        expected.update(visible)
+        rows, problem = inventory.read(nvml)
     except (OSError, RuntimeError, ValueError) as error:
-        problem = str(error)
+        problem = str(error) or "GPU scan failed"
     try:
         rpm = fan.read_rpm()
     except (OSError, RuntimeError, ValueError) as error:
@@ -341,9 +406,7 @@ def tick(policy, nvml, expected):
 
 def serve(config, nvml):
     policy = Policy(config)
-    # Keep GPU IDs across service restarts, but rediscover after a stop or reboot.
-    inventory = RUN / "gpu-uuids"
-    expected = set(inventory.read_text().splitlines()) if inventory.exists() else set()
+    inventory = GPUInventory(RUN)
     previous = None
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
         SOCKET.unlink(missing_ok=True)
@@ -359,12 +422,7 @@ def serve(config, nvml):
                     policy.command(sock.recv(16))
                 except BlockingIOError:
                     break
-            count = len(expected)
-            state = tick(policy, nvml, expected)
-            if len(expected) != count:
-                tmp = RUN / "gpu-uuids.tmp"
-                tmp.write_text("\n".join(sorted(expected)))
-                tmp.replace(inventory)
+            state = tick(policy, nvml, inventory)
             current = (policy.mode, policy.manual, state["problem"])
             if current != previous:
                 logging.info("fan%d mode=%s level=%g%% pwm=%d %s", state["fan_channel"],
@@ -411,7 +469,9 @@ def main():
     nvml = NVML()
     try:
         if inspect:
-            rows = nvml.read()
+            rows, problem = GPUInventory().read(nvml)
+            if problem:
+                raise RuntimeError(problem)
             for gpu in rows:
                 print(f"GPU {gpu['index']} {gpu['name']}: {gpu['temp']} C")
             peak = max(g["temp"] for g in rows)
@@ -420,7 +480,7 @@ def main():
                 save_fan_settings(CONFIG, config, settings)
                 config.update(settings)
                 channel = config["fan_channel"]
-                print(f"Selected fan{channel} / pwm{channel} in {CONFIG}")
+                print(f"Selected fan{channel} / pwm{channel}")
             else:
                 fan = Fan(root, config["fan_channel"])
                 fan.check_mode()
