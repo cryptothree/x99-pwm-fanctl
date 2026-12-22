@@ -33,43 +33,41 @@ Control a shared set of GPU cooling fans on Ubuntu. The systemd service runs wit
 
 If the channel is unavailable in the installer, check that `pwmN_mode` and `pwmN_enable` are both `1`. The [Linux NCT6775 driver](https://github.com/torvalds/linux/blob/v6.8/drivers/hwmon/nct6775-core.c#L830-L835) can report `pwmN_enable=0` at PWM 255. In that case, use the highest verified speed that still leaves the channel in manual PWM mode.
 
-## Check and install
+## Installation
 
-If the service is already running, stop it with `sudo systemctl stop fanctl` before reinstalling. The installer will not stop it for you. It checks the service state before prompting and again before installation. Cancelling either prompt leaves the installation directory untouched.
-
-Clone the repository into your home directory and run the installer:
+Install with the GPUs idle. **Installation starts the service immediately** and enables it at boot.
 
 ```bash
 cd ~
 git clone https://github.com/cryptothree/x99-pwm-fanctl.git
 cd x99-pwm-fanctl
-sudo ./install.sh install
+sudo ./fanctl.sh
 ```
 
-The installer reads the fan channels once and shows RPM, PWM, and any reason a channel is unavailable. Enter the channel number, press Enter for the default (initially `1`, then the saved channel), or type `q` to cancel. If the default is unavailable, you must choose an available channel explicitly. The scan does not change PWM and **cannot verify wiring or polarity**.
+1. Choose **1. Install**. If a previous uninstall left `/opt/fanctl/config.toml`, press Enter to reuse it after a hardware check, or answer `n` to start with the checkout's configuration.
+2. For a fresh setup, choose a channel from the RPM and PWM readings (default: `1`). At `Invert PWM?`, enter `y` for inverted (default) or `n` for normal. The scan cannot verify wiring or polarity. Press `q` at a prompt to cancel without saving.
+3. Check the first readings and confirm the fans spin reliably at the lowest configured speed before increasing the load. If startup or the first sample fails, the installed files remain available for troubleshooting.
 
-At `Invert PWM? (y/n)`, enter `y` for inverted PWM or `n` for normal PWM. Press Enter to accept the displayed default (initially `y`, then the saved setting). Use `q` at either prompt to cancel without saving either selection.
-
-Both settings are saved together in `/opt/fanctl/config.toml`. For example, `fan_channel = 2` pairs `fan2_input` with `pwm2`. The driver receives values from 1 to 254, never 0 or 255. AUTO, manual control, and the safeguards all use the same polarity. Older configurations without `pwm_inverted` retain inverted operation.
-
-The installer enables automatic startup on future boots but does not start the service immediately. Run the read-only check before starting it for the first time:
+## Service management
 
 ```bash
-/usr/bin/python3 -IB /opt/fanctl/daemon.py --check
+sudo /opt/fanctl/fanctl.sh
 ```
 
-Confirm that the reported channel and polarity match your hardware. Start the service with the GPUs idle and verify that the fans spin reliably at the lowest configured setting before increasing the load:
+Run the manager as root or with sudo. Only the monitoring panel, `fanctl`, is linked globally. Once the service is active and `fanctl status` shows valid readings, you can delete the original checkout. Keep `/opt/fanctl` even if you cloned directly into that directory.
 
-```bash
-sudo systemctl start fanctl
-systemctl is-active fanctl
-fanctl status
-fanctl
-```
+| Option | Behavior |
+| --- | --- |
+| 1. Install | Installs, enables and starts in AUTO. Refuses duplicate installations. |
+| 2. Uninstall | Confirms removal and asks whether to purge the configuration (default: keep). |
+| 3 / 4. Start / stop | Starts a stopped service or stops a running one. Stopping requests full speed. |
+| 5. Restart | Requires a running service. Returns to AUTO. |
+| 6. Configure fan | Selects a channel and PWM polarity while stopped. Start manually with option 3. |
+| 7 / 8. Enable / disable auto start | Changes startup at boot without starting or stopping the service. |
+| 9. Check hardware | Reads GPU and fan sensors and validates the config without changing PWM. |
+| 0. Exit | Leaves the service unchanged. |
 
-The installer copies the runtime files to `/opt/fanctl` and links the global command at `/usr/local/bin/fanctl`. If run from `/opt/fanctl`, it installs in place.
-
-**Can I delete the clone after installation?** Yes. With the layout above, once the service reports `active` and `fanctl status` shows valid readings, you can delete `~/x99-pwm-fanctl`. Keep `/opt/fanctl`: it contains the running software, configuration, and uninstaller. If you cloned directly into `/opt/fanctl`, do not delete that checkout.
+The menu refreshes after each action. The selected channel and polarity are saved together in `/opt/fanctl/config.toml`. For example, `fan_channel = 2` pairs `fan2_input` with `pwm2`. All modes use PWM values 1 to 254. Older configurations without `pwm_inverted` retain inverted operation.
 
 ## Controls
 
@@ -97,22 +95,11 @@ A missing GPU, a failed GPU identification or temperature reading, or a tachomet
 
 When the service stops or crashes, systemd also attempts to set full speed rather than restore BIOS control. Software cannot guarantee fan rotation if the controller is inaccessible, the wiring is incorrect, or the hardware fails.
 
-To change the channel or PWM polarity, stop the service first, then run `sudo /usr/bin/python3 -IB /opt/fanctl/daemon.py --select-fan`. You can also edit `/opt/fanctl/config.toml` directly. Check the configuration before restarting:
-
-```bash
-/usr/bin/python3 -IB /opt/fanctl/daemon.py --check
-sudo systemctl restart fanctl
-journalctl -u fanctl -n 50 --no-pager
-```
+To adjust the curve, edit `/opt/fanctl/config.toml`, run the hardware check (9), then restart (5) or start (3). For diagnostics use `journalctl -u fanctl -n 50 --no-pager`.
 
 ## Uninstall
 
-Choose one command:
-
-```bash
-sudo /opt/fanctl/install.sh uninstall          # Keep config.toml
-sudo /opt/fanctl/install.sh uninstall --purge  # Also remove config.toml
-```
+Select **2** in `sudo /opt/fanctl/fanctl.sh`. Confirm removal, then press Enter to keep the configuration or `y` to purge it. The manager disables auto start. If the service is running, stopping it requests full speed using the active channel and polarity. If already stopped, the manager only checks the hardware and leaves PWM unchanged. Check the fans immediately if a warning appears. **Reboot to restore your BIOS fan settings.**
 
 ## Local tests
 
@@ -120,7 +107,7 @@ Tests use simulated sensors and temporary files. They do not require NVIDIA hard
 
 ```bash
 python3 -IB -m unittest discover -s tests -v
-bash -n install.sh
+bash -n fanctl.sh
 ```
 
 ## License

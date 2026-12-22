@@ -235,6 +235,19 @@ class HardwareTest(unittest.TestCase):
         self.command("--failsafe")
         self.assertEqual(self.pwm.read_text(), "1\n")
 
+    def test_offline_check_never_applies_edited_polarity_or_channel(self):
+        self.command()
+        self.command("--failsafe")
+        (self.run / "fan-channel").unlink()
+        self.add_fan(2, 4500)
+        for channel in ("1", "2"):
+            with patch("builtins.input", side_effect=[channel, "n"]):
+                self.command("--select-fan")
+            with patch.object(Path, "write_text", side_effect=AssertionError):
+                self.assertIn("PWM unchanged", self.command("--check"))
+            self.assertEqual(self.pwm.read_text(), "1\n")
+            self.assertEqual((self.root / "pwm2").read_text(), "95\n")
+
     def test_normal_auto_manual_and_failsafe(self):
         self.policy.cfg["pwm_inverted"] = False
         self.policy.cfg["cooldown_seconds"] = 0

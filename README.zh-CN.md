@@ -33,43 +33,41 @@
 
 如果安装时无法选择该通道，请检查 `pwmN_mode` 和 `pwmN_enable` 是否都为 `1`。[Linux NCT6775 驱动](https://github.com/torvalds/linux/blob/v6.8/drivers/hwmon/nct6775-core.c#L830-L835) 在 PWM 为 255 时可能将 `pwmN_enable` 显示为 `0`。遇到这种情况，请改用仍能保持手动 PWM 模式的最高转速档位。
 
-## 检查与安装
+## 安装
 
-重新安装前，如服务正在运行，请先执行 `sudo systemctl stop fanctl`。安装脚本不会代替你停服，选择前和正式安装前都会检查服务状态。在任一步提示中取消，都不会改动安装目录。
-
-先把仓库克隆到用户主目录，运行安装脚本：
+请在 GPU 空闲时安装。**安装完成后会立即启动服务，并启用开机自启。**
 
 ```bash
 cd ~
 git clone https://github.com/cryptothree/x99-pwm-fanctl.git
 cd x99-pwm-fanctl
-sudo ./install.sh install
+sudo ./fanctl.sh
 ```
 
-安装时会扫描一次风扇通道，显示转速、PWM 值和不可选的原因。输入通道编号，或直接回车使用默认值（首次为 `1`，重装时为已保存的通道），输入 `q` 取消。如果默认通道不可用，必须明确选择其他可用通道。扫描不会改动 PWM，也**无法验证接线或极性**。
+1. 选择 **1. Install**。如果之前卸载时保留了 `/opt/fanctl/config.toml`，回车默认沿用并校验硬件，不再询问通道和极性。输入 `n` 则使用仓库中的配置重新选择。
+2. 新安装时，根据转速和 PWM 读数选择风扇通道（默认 `1`）。看到 `Invert PWM?` 时，反向选 `y`（默认），正向选 `n`。扫描无法验证接线或极性。任一步提示中输入 `q` 可取消，不保存选择。
+3. 查看首次采样结果，确认风扇在最低档也能稳定转动后再增加负载。启动或首次采样失败时会保留安装文件，方便排查。
 
-看到 `Invert PWM? (y/n)` 时，反向输入 `y`，正向输入 `n`。回车接受显示的默认值（首次为 `y`，重装时为上次保存的设置）。任一步输入 `q` 取消，两项选择都不会保存。
-
-两项设置一起写入 `/opt/fanctl/config.toml`。例如 `fan_channel = 2` 表示读取 `fan2_input`、控制 `pwm2`。程序只写入 1 至 254 之间的值，避开 0 和 255。自动档、手动档和保护动作都使用相同的极性。旧配置未指定 `pwm_inverted` 时，沿用反向设置。
-
-安装脚本会启用开机自启，但不会立即启动服务。首次启动前先做只读检查：
+## 服务管理
 
 ```bash
-/usr/bin/python3 -IB /opt/fanctl/daemon.py --check
+sudo /opt/fanctl/fanctl.sh
 ```
 
-确认输出的通道和极性与实际硬件一致后，在 GPU 空闲时启动服务。先确认风扇在配置的最低档位也能稳定运转，再逐步增加负载：
+管理菜单需要 root 或 sudo 权限。只有日常监控面板 `fanctl` 注册为全局命令。确认服务为 `active`、`fanctl status` 读数正常后，可以删除原克隆目录。请保留 `/opt/fanctl`，直接克隆到这里的仓库也不能删除。
 
-```bash
-sudo systemctl start fanctl
-systemctl is-active fanctl
-fanctl status
-fanctl
-```
+| 选项 | 行为 |
+| --- | --- |
+| 1. 安装 | 安装、启用开机自启并以 AUTO 启动。拒绝重复安装。 |
+| 2. 卸载 | 确认卸载后询问是否清除配置，默认保留。 |
+| 3 / 4. 启动 / 停止 | 仅启动未运行的服务或停止正在运行的服务。停服时请求全速。 |
+| 5. 重启 | 仅限运行中的服务，重启后回到 AUTO。 |
+| 6. 配置风扇 | 停服后重新选择通道及 PWM 极性，完成后需手动选 3 启动。 |
+| 7 / 8. 启用 / 禁用开机自启 | 不改变服务当前的运行状态。 |
+| 9. 检查硬件 | 只读检查 GPU、风扇和配置，不改 PWM。 |
+| 0. 退出 | 不改变服务状态。 |
 
-安装脚本将运行文件放在 `/opt/fanctl`，并创建全局命令链接 `/usr/local/bin/fanctl`。已位于 `/opt/fanctl` 时就地安装。
-
-**安装后可以删除克隆目录吗？** 可以。按上面方式安装后，确认服务状态为 `active`、`fanctl status` 读数正常，就可以删除 `~/x99-pwm-fanctl`。后续配置、运行和卸载都使用 `/opt/fanctl`，请保留这个目录。如果直接把仓库克隆到 `/opt/fanctl`，那就是安装目录，不能删除。
+每次操作后菜单刷新状态。通道和极性一起保存在 `/opt/fanctl/config.toml`。例如 `fan_channel = 2` 表示读取 `fan2_input`、控制 `pwm2`。所有模式只写入 1 至 254 之间的 PWM 值。旧配置未指定 `pwm_inverted` 时沿用反向设置。
 
 ## 操作
 
@@ -97,22 +95,11 @@ fanctl
 
 服务停止或异常退出时也会尝试请求最高档，不会恢复 BIOS 控制。控制器不可访问、接线异常或硬件故障时，软件不能保证风扇实际转动。
 
-如需更换通道或 PWM 极性，先停止服务，再运行 `sudo /usr/bin/python3 -IB /opt/fanctl/daemon.py --select-fan`。也可以直接编辑 `/opt/fanctl/config.toml`。修改后先检查配置再重启：
-
-```bash
-/usr/bin/python3 -IB /opt/fanctl/daemon.py --check
-sudo systemctl restart fanctl
-journalctl -u fanctl -n 50 --no-pager
-```
+如需调整曲线，编辑 `/opt/fanctl/config.toml`，先选择 9 检查硬件和配置，再选 5 重启或 3 启动。排查问题可用 `journalctl -u fanctl -n 50 --no-pager` 查看日志。
 
 ## 卸载
 
-以下两条命令二选一：
-
-```bash
-sudo /opt/fanctl/install.sh uninstall          # 保留 config.toml
-sudo /opt/fanctl/install.sh uninstall --purge  # 同时移除 config.toml
-```
+运行 `sudo /opt/fanctl/fanctl.sh`，选择 **2**。确认卸载后，回车保留配置，或输入 `y` 同时清除配置。管理脚本会禁用开机自启。如果服务正在运行，停服时会按运行中的通道和极性请求全速；如果服务已停止，只做硬件检查，不改动 PWM。出现警告时请立即检查风扇。**重启电脑后恢复 BIOS 风扇设置。**
 
 ## 本地测试
 
@@ -120,7 +107,7 @@ sudo /opt/fanctl/install.sh uninstall --purge  # 同时移除 config.toml
 
 ```bash
 python3 -IB -m unittest discover -s tests -v
-bash -n install.sh
+bash -n fanctl.sh
 ```
 
 ## 许可
