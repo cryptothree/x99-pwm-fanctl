@@ -10,24 +10,26 @@ Control a shared set of fans on Ubuntu using the temperature of the hottest NVID
 
 - Ubuntu with systemd, a `sudo` group, and system Python 3.11 or later with `curses` and `tomllib`.
 - An NVIDIA driver providing `libnvidia-ml.so.1`. The service reads NVML directly without launching `nvidia-smi`.
-- Exactly one Linux hwmon controller named `nct6798`, with both `pwm1_mode` and `pwm1_enable` set to `1`. Load the driver at boot.
-- The reference setup uses an externally powered fan controller. The motherboard's SYS_FAN header supplies PWM and receives one tachometer signal. Only `fan1_input` is monitored, so the service cannot detect each fan stopping independently. Do not run another controller that writes to `pwm1`.
+- Exactly one Linux hwmon controller named `nct6798`. Load its driver at boot. On the chosen channel `N`, both `pwmN_mode` and `pwmN_enable` must be `1` (manual PWM).
+- The reference setup uses an externally powered fan controller. The motherboard's SYS_FAN header supplies PWM and receives one tachometer signal. Only `fanN_input` is monitored, so the service cannot detect each fan stopping independently. Do not run another controller that writes to `pwmN`.
 
 ## Check and install
 
-Clone the repository into your home directory and run the read-only check. It verifies that the service can read the hardware, telemetry, and configuration. **It cannot verify the wiring or PWM polarity.**
+Clone the repository into your home directory and run the installer:
 
 ```bash
 cd ~
 git clone https://github.com/cryptothree/x99-pwm-fanctl.git
 cd x99-pwm-fanctl
-/usr/bin/python3 -IB daemon.py --check
+sudo ./install.sh install
 ```
 
-Once you have confirmed that the hardware matches, install and start the service:
+The installer reads the fan channels once and shows RPM, PWM, and any reason a channel is unavailable. Enter the channel number, press Enter for the default (initially `1`, then the saved channel), or type `q` to cancel. If the default is unavailable, you must choose an available channel explicitly. The scan does not change PWM and **cannot verify wiring or polarity**.
+
+The choice is saved as `fan_channel` in `/opt/fanctl/config.toml`. For example, `fan_channel = 2` pairs `fan2_input` with `pwm2`. Verify that both belong to your external controller. Check the installed configuration without writing PWM, then start the service:
 
 ```bash
-sudo ./install.sh install
+/usr/bin/python3 -IB /opt/fanctl/daemon.py --check
 sudo systemctl start fanctl
 systemctl is-active fanctl
 fanctl status
@@ -62,7 +64,7 @@ The service increases speed as soon as it detects a temperature rise. To reduce 
 
 A missing GPU, a failed temperature reading, or a tachometer fault triggers a full-speed request. When the service stops or crashes, systemd also attempts to set full speed rather than restore BIOS control. Software cannot guarantee fan rotation if the controller is inaccessible, the wiring is incorrect, or the hardware fails.
 
-After editing `/opt/fanctl/config.toml`, check the configuration before restarting:
+To choose a different channel, stop the service first, then run `sudo /usr/bin/python3 -IB /opt/fanctl/daemon.py --select-fan`. You can also edit `/opt/fanctl/config.toml` directly. Check the configuration before restarting:
 
 ```bash
 /usr/bin/python3 -IB /opt/fanctl/daemon.py --check

@@ -1,8 +1,11 @@
 """No root access, NVML or sysfs required. Never use real fan controls."""
 from contextlib import ExitStack
 import curses
+import io
+import os
 from pathlib import Path
 import runpy
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -13,7 +16,7 @@ cli = runpy.run_path(str(BASE / "fanctl"))
 
 
 def config():
-    return dict(poll_seconds=2, cooldown_seconds=15, hysteresis_c=2, emergency_c=65,
+    return dict(fan_channel=1, poll_seconds=2, cooldown_seconds=15, hysteresis_c=2, emergency_c=65,
                 curve=[[25, 25], [30, 50], [35, 75], [40, 100]])
 
 
@@ -25,7 +28,9 @@ class PolicyTest(unittest.TestCase):
         daemon["load_config"]()
         with TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.toml"
-            for key, value in (("poll_seconds", "0"), ("poll_seconds", "true"),
+            for key, value in (("fan_channel", "0"), ("fan_channel", "-1"),
+                               ("fan_channel", "true"), ("fan_channel", "2.0"),
+                               ("poll_seconds", "0"), ("poll_seconds", "true"),
                                ("curve", "[[20, 100], [30, 25], [40, 100]]"),
                                ("curve", "[[20, 25], [40, 99]]"),
                                ("curve", "[[20, 25], [40, nan]]")):
@@ -73,19 +78,96 @@ class HardwareTest(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        (self.root / "fan1_input").write_text("12345\n")
+        self.run = Path(tmp.name)
+        self.root = self.run / "hwmon7"
+        self.root.mkdir()
+        (self.root / "name").write_text("nct6798\n")
+        self.cfg = self.run / "config.toml"
+        self.cfg.write_text("".join(f"{k} = {v}\n" for k, v in config().items()))
+        self.add_fan(1, 12345)
         self.pwm = self.root / "pwm1"
-        self.pwm.write_text("95\n")
         self.nvml = Mock()
-        self.nvml.read.return_value = [dict(temp=25, uuid="A"), dict(temp=41, uuid="B")]
+        self.nvml.read.return_value = [dict(index=0, name="GPU A", temp=25, uuid="A"),
+                                       dict(index=1, name="GPU B", temp=41, uuid="B")]
+        self.enterContext(patch.dict(daemon["main"].__globals__, HWMON=self.run, RUN=self.run,
+                                     CONFIG=self.cfg, NVML=lambda: self.nvml, serve=Mock()))
         self.expected = set()
         self.policy = daemon["Policy"](config())
 
+    def add_fan(self, channel, rpm, mode=1, enabled=1):
+        for key, value in ((f"fan{channel}_input", rpm), (f"pwm{channel}", 95),
+                           (f"pwm{channel}_mode", mode), (f"pwm{channel}_enable", enabled)):
+            (self.root / key).write_text(f"{value}\n")
+
+    def command(self, *args):
+        with patch.object(sys, "argv", ["daemon.py", *args]), patch.object(os, "geteuid", return_value=0), \
+                patch.dict(os.environ, RUNTIME_DIRECTORY=str(self.run)), patch.object(sys, "stdout", io.StringIO()) as out:
+            daemon["main"]()
+            return out.getvalue()
+
     def tick(self):
-        fn = daemon["tick"]
-        with patch.dict(fn.__globals__, controller=lambda: self.root):
-            return fn(self.policy, self.nvml, self.expected)
+        return daemon["tick"](self.policy, self.nvml, self.expected)
+
+    def test_select_fan_then_check_and_control_only_that_channel(self):
+        self.add_fan(2, 4500)
+        before = self.cfg.read_text().replace("fan_channel = 1", "fan_channel = 1  # external controller")
+        self.cfg.write_text(before)
+        with patch("builtins.input", return_value="2"):
+            output = self.command("--select-fan")
+        self.assertIn("12345 RPM", output)
+        self.assertIn("4500 RPM", output)
+        self.assertEqual(self.cfg.read_text(), before.replace("fan_channel = 1", "fan_channel = 2"))
+        self.assertIn("fan2: 4500 RPM", self.command("--check"))
+        self.assertEqual((self.root / "pwm2").read_text(), "95\n")
+        self.policy = daemon["Policy"](daemon["load_config"](self.cfg))
+        state = self.tick()
+        self.assertEqual((state["fan_channel"], state["rpm"]), (2, 4500))
+        self.assertEqual((self.root / "pwm2").read_text(), "1\n")
+        self.assertEqual(self.pwm.read_text(), "95\n")
+
+    def test_default_and_reinstall(self):
+        self.add_fan(2, 5000)
+        self.cfg.write_text(self.cfg.read_text().replace("fan_channel = 1\n", ""))
+        with patch("builtins.input", side_effect=["", "2", ""]):
+            self.assertIn("Selected fan1", self.command("--select-fan"))
+            self.command("--select-fan")
+            self.assertIn("Selected fan2", self.command("--select-fan"))
+
+    def test_invalid_candidates_do_not_trigger_fallback(self):
+        self.add_fan(1, 0)
+        self.add_fan(2, 4000, mode=0)
+        self.add_fan(3, 4100, enabled=2)
+        self.add_fan(4, 4200)
+        (self.root / "pwm4").unlink()
+        with self.assertRaisesRegex(RuntimeError, "No usable"):
+            self.command("--select-fan")
+        self.add_fan(5, 4300)
+        before = self.cfg.read_text()
+        with patch("builtins.input", side_effect=["", "2", "3", "4", "q"]), self.assertRaises(SystemExit):
+            self.command("--select-fan")
+        self.assertEqual(self.cfg.read_text(), before)
+        with patch("builtins.input", side_effect=EOFError), self.assertRaises(SystemExit):
+            self.command("--select-fan")
+
+    def test_shutdown_uses_active_channel_even_if_config_changes(self):
+        self.add_fan(2, 4000)
+        with patch("builtins.input", return_value="2"):
+            self.command("--select-fan")
+        self.command()
+        self.assertEqual((self.root / "pwm2").read_text(), "1\n")
+        (self.root / "pwm2").write_text("127\n")
+        self.cfg.write_text("fan_channel = 1\n")
+        self.command("--failsafe")
+        self.assertEqual((self.root / "pwm2").read_text(), "1\n")
+        self.assertEqual(self.pwm.read_text(), "95\n")
+
+    def test_mode_change_blocks_writes(self):
+        self.add_fan(2, 4500, enabled=2)
+        self.policy.cfg["fan_channel"] = 2
+        with self.assertRaisesRegex(RuntimeError, "pwm2"):
+            self.tick()
+        self.assertEqual((self.root / "pwm2").read_text(), "95\n")
+        self.assertEqual(self.pwm.read_text(), "95\n")
 
     def test_hottest_and_missing_gpu(self):
         self.assertEqual(self.tick()["temperature"], 41)
@@ -110,21 +192,19 @@ class HardwareTest(unittest.TestCase):
     def test_unreadable_pwm_falls_back_to_full_speed(self):
         self.pwm.write_text("unavailable")
         with self.assertRaises(ValueError):
-            daemon["set_pwm"](self.root, 127)
+            daemon["Fan"](self.root, 1).set_pwm(127)
         self.assertEqual(self.pwm.read_text(), "1\n")
 
     def test_failed_write_and_bounds(self):
         with patch.object(Path, "write_text") as write:
             with self.assertRaisesRegex(RuntimeError, "mismatch"):
-                daemon["set_pwm"](self.root, 127)
+                daemon["Fan"](self.root, 1).set_pwm(127)
             write.assert_called_with("1\n")
         for value in (0, 192, 255):
             with self.assertRaises(ValueError):
-                daemon["set_pwm"](self.root, value)
+                daemon["Fan"](self.root, 1).set_pwm(value)
 
     def test_start_outside_service_rejected_before_io(self):
-        import os
-        import sys
         with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["daemon.py"]), \
                 patch.object(sys, "stderr"), patch.object(os, "geteuid", return_value=0), \
                 patch.dict(daemon["main"].__globals__, controller=Mock(side_effect=AssertionError)):
@@ -134,7 +214,7 @@ class HardwareTest(unittest.TestCase):
 
 class PanelTest(unittest.TestCase):
     def setUp(self):
-        self.state = dict(mode="auto", manual=62.5, rpm=11157, pwm=95, level=62.5,
+        self.state = dict(fan_channel=2, mode="auto", manual=62.5, rpm=11157, pwm=95, level=62.5,
                           temperature=33, interval=2, problem="",
                           gpus=[dict(index=i, name="Tesla P100", temp=33,
                                      watts=175, limit=250, usage=80) for i in range(8)])
@@ -153,6 +233,10 @@ class PanelTest(unittest.TestCase):
             with patch.object(curses, "has_colors", return_value=False):
                 cli["panel"](self.win, self.state, None, 99, "")
         self.win.refresh.assert_called()
+        self.assertTrue(any("FAN 2" in c.args[2] for c in self.win.addnstr.call_args_list))
+        with patch.object(sys, "stdout", io.StringIO()) as out:
+            cli["print_status"](self.state)
+            self.assertIn("fan2: 11157 RPM", out.getvalue())
 
     def test_arrows_cancel_and_confirm(self):
         send = Mock()

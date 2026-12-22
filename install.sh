@@ -11,7 +11,7 @@ files=(fanctl daemon.py config.toml fanctl.service install.sh)
 
 die() { printf 'fanctl: %s\n' "$*" >&2; exit 1; }
 usage() {
-    printf '%s\n' 'sudo ./install.sh install             Install and enable; do not start' \
+    printf '%s\n' 'sudo ./install.sh install             Select a fan, install and enable; do not start' \
         'sudo ./install.sh uninstall           Remove fanctl, keep config.toml' \
         'sudo ./install.sh uninstall --purge   Also remove config.toml'
 }
@@ -46,8 +46,8 @@ install_app() {
         chmod 644 "$base/$f"
     done
     chmod 755 "$base/fanctl" "$base/install.sh"
-    /usr/bin/python3 -IB "$base/daemon.py" --check
     systemd-analyze verify "$base/fanctl.service"
+    /usr/bin/python3 -IB "$base/daemon.py" --select-fan
     if [[ ! -d /usr/local/bin ]]; then install -d /usr/local/bin; fi
     if [[ ! -L $cli ]]; then ln -s "$base/fanctl" "$cli"; fi
     systemctl daemon-reload

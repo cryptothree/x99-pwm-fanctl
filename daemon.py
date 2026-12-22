@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IB
-"""X99 / NCT6798 fan1 controller. The external PWM controller is inverted."""
+"""X99 / NCT6798 fan controller. The external PWM controller is inverted."""
 
 import argparse
 import ctypes as c
@@ -9,11 +9,14 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import socket
+from tempfile import NamedTemporaryFile
 import time
 import tomllib
 
 CONFIG = Path(__file__).resolve().with_name("config.toml")
+HWMON = Path("/sys/class/hwmon")
 RUN = Path("/run/fanctl")
 SOCKET = RUN / "control.sock"
 FULL_PWM = 1
@@ -82,9 +85,12 @@ class NVML:
 def load_config(path=CONFIG):
     with path.open("rb") as source:
         config = tomllib.load(source)
+    config.setdefault("fan_channel", 1)
+    if type(config["fan_channel"]) is not int or config["fan_channel"] < 1:
+        raise ValueError("fan_channel must be a positive integer")
     bounds = {"poll_seconds": (1, 3), "cooldown_seconds": (0, 120),
               "hysteresis_c": (0, 5), "emergency_c": (40, 70)}
-    if config.keys() != bounds.keys() | {"curve"}:
+    if config.keys() != bounds.keys() | {"curve", "fan_channel"}:
         raise ValueError("Missing or unknown config key")
     for name, (low, high) in bounds.items():
         if type(config[name]) is not int or not low <= config[name] <= high:
@@ -102,6 +108,25 @@ def load_config(path=CONFIG):
     if last_speed != 100:
         raise ValueError("Last point must be full speed")
     return config
+
+
+def save_channel(path, config, channel):
+    # tomllib is read-only. Preserve comments and validate the edited file before replacing it.
+    text, count = re.subn(r"(?m)^([ \t]*fan_channel[ \t]*=[ \t]*)[^#\s]+",
+                          lambda m: m[1] + str(channel), path.read_text())
+    if not count:
+        text = f"fan_channel = {channel}\n" + text
+    with NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        draft = Path(tmp.name)
+        try:
+            tmp.write(text)
+            tmp.flush()
+            if load_config(draft) != {**config, "fan_channel": channel}:
+                raise ValueError("Unexpected configuration change")
+            draft.chmod(path.stat().st_mode & 0o777)
+            draft.replace(path)
+        finally:
+            draft.unlink(missing_ok=True)
 
 
 def interpolate(points, temp):
@@ -180,37 +205,79 @@ class Policy:
 
 
 def controller():
-    matches = [p.parent.resolve() for p in Path("/sys/class/hwmon").glob("hwmon*/name")
+    matches = [p.parent.resolve() for p in HWMON.glob("hwmon*/name")
                if p.read_text().strip() == "nct6798"]
     if len(matches) != 1:
         raise RuntimeError("Expected one nct6798 controller")
-    root = matches[0]
-    if any((root / key).read_text().strip() != "1" for key in ("pwm1_mode", "pwm1_enable")):
-        raise RuntimeError("Set SYS_FAN to manual PWM in BIOS first")
-    return root
+    return matches[0]
 
 
-def set_pwm(root, target):
-    if not FULL_PWM <= target <= to_pwm(25):
-        raise ValueError("Invalid PWM")
-    path = root / "pwm1"
-    try:
-        if int(path.read_text()) == target:
-            return
-        path.write_text(f"{target}\n")
-        if int(path.read_text()) != target:
-            raise RuntimeError("PWM readback mismatch")
-    except (OSError, ValueError, RuntimeError):
-        # Manual PWM is already verified. Request full speed even if readback fails.
-        path.write_text(f"{FULL_PWM}\n")
-        raise
+class Fan:
+    def __init__(self, root, channel):
+        self.channel = channel
+        self.pwm = root / f"pwm{channel}"
+        self.tach = root / f"fan{channel}_input"
+
+    def check_mode(self):
+        if not self.pwm.is_file():
+            raise RuntimeError(f"Missing {self.pwm.name}")
+        for suffix in ("mode", "enable"):
+            if self.pwm.with_name(f"{self.pwm.name}_{suffix}").read_text().strip() != "1":
+                raise RuntimeError(f"Set {self.pwm.name} to manual PWM in BIOS first")
+
+    def read_rpm(self):
+        rpm = int(self.tach.read_text())
+        if rpm <= 0:
+            raise RuntimeError(f"fan{self.channel} stalled or no tachometer signal")
+        return rpm
+
+    def set_pwm(self, target):
+        if not FULL_PWM <= target <= to_pwm(25):
+            raise ValueError("Invalid PWM")
+        self.check_mode()
+        try:
+            if int(self.pwm.read_text()) == target:
+                return
+            self.pwm.write_text(f"{target}\n")
+            if int(self.pwm.read_text()) != target:
+                raise RuntimeError("PWM readback mismatch")
+        except (OSError, ValueError, RuntimeError):
+            # Manual PWM is already verified. Request full speed even if readback fails.
+            self.pwm.write_text(f"{FULL_PWM}\n")
+            raise
 
 
-def read_rpm(root):
-    rpm = int((root / "fan1_input").read_text())
-    if rpm <= 0:
-        raise RuntimeError("Fan1 stalled or no tachometer signal")
-    return rpm
+def select_channel(root, default):
+    channels = sorted(int(m[1]) for p in root.glob("fan*_input")
+                      if (m := re.fullmatch(r"fan([1-9]\d*)_input", p.name)))
+    available = {}
+    print("NCT6798 channels (read-only). Only select a verified inverted PWM controller.")
+    for channel in channels:
+        fan = Fan(root, channel)
+        label = f"  fan{channel}"
+        try:
+            label += f"  {fan.read_rpm():5d} RPM"
+            label += f"  pwm{channel}={int(fan.pwm.read_text())}/255"
+            fan.check_mode()
+        except (OSError, RuntimeError, ValueError) as error:
+            print(f"{label}  unavailable: {error}")
+            continue
+        print(label)
+        available[str(channel)] = channel
+    if not available:
+        raise RuntimeError("No usable fan channel. Check RPM feedback and manual PWM mode.")
+    fallback = str(default) if str(default) in available else ""
+    hint = f" [{fallback}]" if fallback else ""
+    while True:
+        try:
+            choice = input(f"Fan channel{hint} (q to cancel): ").strip() or fallback
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit("Fan selection cancelled") from None
+        if choice.lower() == "q":
+            raise SystemExit("Fan selection cancelled")
+        if choice in available:
+            return available[choice]
+        print("Select an available channel: " + ", ".join(available))
 
 
 def notify(message):
@@ -221,7 +288,7 @@ def notify(message):
 
 
 def tick(policy, nvml, expected):
-    root = controller()
+    fan = Fan(controller(), policy.cfg["fan_channel"])
     rpm, rows, problem = None, [], ""
     try:
         rows = nvml.read()
@@ -232,7 +299,7 @@ def tick(policy, nvml, expected):
     except (OSError, RuntimeError, ValueError) as error:
         problem = str(error)
     try:
-        rpm = read_rpm(root)
+        rpm = fan.read_rpm()
     except (OSError, RuntimeError, ValueError) as error:
         problem = (problem + "; " if problem else "") + str(error)
 
@@ -243,8 +310,9 @@ def tick(policy, nvml, expected):
     else:
         level, problem = policy.select(temp, time.monotonic())
     pwm = to_pwm(level)
-    set_pwm(root, pwm)
-    return dict(mode=policy.mode, manual=policy.manual, level=level, pwm=pwm, rpm=rpm,
+    fan.set_pwm(pwm)
+    return dict(fan_channel=fan.channel, mode=policy.mode, manual=policy.manual,
+                level=level, pwm=pwm, rpm=rpm,
                 temperature=temp, gpus=rows, problem=problem, interval=policy.cfg["poll_seconds"],
                 sampled=time.monotonic())
 
@@ -277,8 +345,8 @@ def serve(config, nvml):
                 tmp.replace(inventory)
             current = (policy.mode, policy.manual, state["problem"])
             if current != previous:
-                logging.info("mode=%s level=%g%% pwm=%d %s", policy.mode, state["level"],
-                             state["pwm"], state["problem"])
+                logging.info("fan%d mode=%s level=%g%% pwm=%d %s", state["fan_channel"],
+                             policy.mode, state["level"], state["pwm"], state["problem"])
             tmp = RUN / "status.tmp"
             tmp.write_text(json.dumps(state))
             tmp.replace(RUN / "status.json")
@@ -291,25 +359,43 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--check", action="store_true", help="read-only hardware and config check")
+    options.add_argument("--select-fan", action="store_true", help="check hardware and save the selected channel")
     options.add_argument("--failsafe", action="store_true", help="force verified high speed")
     args = parser.parse_args()
-    if not args.check:
+    inspect = args.check or args.select_fan
+    active = RUN / "fan-channel"
+    if not inspect:
         if os.geteuid() != 0 or os.environ.get("RUNTIME_DIRECTORY") != str(RUN):
             parser.error("Use the installed systemd service")
-        set_pwm(controller(), FULL_PWM)
         if args.failsafe:
+            # The config may have changed since startup. Only touch the channel we owned.
+            if active.exists():
+                Fan(controller(), int(active.read_text())).set_pwm(FULL_PWM)
             return
-    config = load_config()
+    config = load_config(CONFIG)
+    root = controller()
+    if not inspect:
+        fan = Fan(root, config["fan_channel"])
+        if not fan.tach.is_file():
+            raise RuntimeError(f"Missing {fan.tach.name}")
+        fan.set_pwm(FULL_PWM)
+        active.write_text(str(fan.channel))
     nvml = NVML()
     try:
-        if args.check:
-            root = controller()
+        if inspect:
             rows = nvml.read()
             for gpu in rows:
                 print(f"GPU {gpu['index']} {gpu['name']}: {gpu['temp']} C")
             peak = max(g["temp"] for g in rows)
-            print(f"fan1: {read_rpm(root)} RPM, PWM {(root / 'pwm1').read_text().strip()}/255")
-            print(f"Auto target: {interpolate(config['curve'], peak):g}% | read-only, no change")
+            if args.select_fan:
+                channel = select_channel(root, config["fan_channel"])
+                save_channel(CONFIG, config, channel)
+                print(f"Selected fan{channel} / pwm{channel} in {CONFIG}")
+            else:
+                fan = Fan(root, config["fan_channel"])
+                fan.check_mode()
+                print(f"fan{fan.channel}: {fan.read_rpm()} RPM, PWM {int(fan.pwm.read_text())}/255")
+            print(f"Auto target: {interpolate(config['curve'], peak):g}% | PWM unchanged")
         else:
             serve(config, nvml)
     finally:
